@@ -1,2 +1,3 @@
-/target
-
+/target/
+*.mp4
+/clipper-*.png
