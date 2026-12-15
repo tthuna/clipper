@@ -1,463 +1,698 @@
-//! The on-demand GPUI window: clip list, trim, settings.
-
-use crate::config::clips_dir;
-use crate::media::{self, HNS};
-use crate::{AppState, notify, sys};
-use gpui::prelude::*;
-use gpui::{
-    App, ClickEvent, Context, Div, FocusHandle, KeyDownEvent, MouseButton, RenderImage, SharedString, Stateful,
-    Window, div, img, px, rgb,
+mod editor;
+mod options;
+mod timeline;
+use crate::{
+    AppState, Config, Request,
+    media::{self, HNS},
+    notify, sys,
 };
-use std::path::PathBuf;
-use std::sync::Arc;
-
-const THUMB_W: u32 = 320;
-const THUMB_H: u32 = 180;
-
-#[derive(Clone)]
-pub struct Clip {
-    pub path: PathBuf,
-    pub name: String,
-    pub size: u64,
-    pub secs: u32,
+use gpui::{img, prelude::*, *};
+use std::{
+    cell::Cell,
+    collections::HashMap,
+    path::{Path, PathBuf},
+    rc::Rc,
+    sync::Arc,
+};
+use timeline::{Target, Timeline, clock, precise};
+const BG: u32 = 0x0e0e10;
+const PANEL: u32 = 0x18181b;
+const CONTROL: u32 = 0x29292f;
+const HOVER: u32 = 0x393940;
+const GRAY: u32 = 0xa7a7b1;
+const GREEN: u32 = 0x6ee7a4;
+const RED: u32 = 0xff818a;
+type Picture = Arc<RenderImage>;
+fn picture(bytes: Vec<u8>, w: u32, h: u32) -> Option<Picture> {
+    let pixels = image::RgbaImage::from_raw(w, h, bytes)?;
+    Some(Arc::new(RenderImage::new(vec![image::Frame::new(pixels)])))
 }
-
-struct Trim {
-    start: u32,
-    end: u32,
-    thumb_start: Option<Arc<RenderImage>>,
-    thumb_end: Option<Arc<RenderImage>>,
+fn row() -> Div {
+    div().flex().items_center().gap(px(8.))
 }
-
-pub struct MainView {
-    clips: Vec<Clip>,
-    selected: Option<usize>,
-    trim: Option<Trim>,
-    capturing_key: bool,
-    focus: FocusHandle,
-    status: SharedString,
+fn column() -> Div {
+    div().flex().flex_col()
 }
-
-fn load_clips() -> Vec<Clip> {
-    media::com_init();
-    let mut clips: Vec<Clip> = std::fs::read_dir(clips_dir())
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("mp4")))
-        .map(|e| {
-            let path = e.path();
-            Clip {
-                name: path.file_stem().unwrap_or_default().to_string_lossy().into_owned(),
-                size: e.metadata().map(|m| m.len()).unwrap_or(0),
-                secs: media::duration(&path).map(|d| ((d + HNS / 2) / HNS) as u32).unwrap_or(0),
-                path,
-            }
-        })
-        .collect();
-    clips.sort_by(|a, b| b.name.cmp(&a.name)); // names are timestamps: newest first
-    clips
-}
-
-fn button(id: impl Into<SharedString>, label: impl Into<SharedString>) -> Stateful<Div> {
-    div()
-        .id(gpui::ElementId::Name(id.into()))
-        .px_3()
-        .py_1()
-        .rounded_md()
-        .bg(rgb(0x3f3f46))
-        .hover(|s| s.bg(rgb(0x52525b)))
-        .active(|s| s.bg(rgb(0x71717a)))
+fn button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
+    row()
+        .id(id)
+        .justify_center()
+        .h(px(32.))
+        .px(px(12.))
+        .rounded(px(7.))
+        .bg(rgb(CONTROL))
+        .hover(|s| s.bg(rgb(HOVER)))
         .cursor_pointer()
+        .whitespace_nowrap()
         .child(label.into())
 }
-
-pub fn pretty_hotkey(s: &str) -> String {
-    s.split('+')
-        .map(|p| {
-            let mut c = p.chars();
-            c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
-        })
-        .collect::<Vec<String>>()
-        .join("+")
+fn keys(text: &str) -> Div {
+    row().gap(px(4.)).children(text.split('+').map(|k| {
+        row()
+            .justify_center()
+            .min_w(px(26.))
+            .h(px(26.))
+            .px(px(7.))
+            .bg(rgb(CONTROL))
+            .border_b_2()
+            .border_color(rgb(0x434349))
+            .rounded(px(6.))
+            .font_weight(FontWeight::BOLD)
+            .text_size(px(11.))
+            .child(k.to_uppercase())
+    }))
 }
-
-impl MainView {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let view = Self {
-            clips: Vec::new(),
-            selected: None,
-            trim: None,
-            capturing_key: false,
-            focus: cx.focus_handle(),
-            status: "".into(),
-        };
-        view.focus.focus(window, cx);
-        view.refresh(cx);
-        view
-    }
-
-    pub fn refresh(&self, cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| {
-            let clips = cx.background_spawn(async move { load_clips() }).await;
-            let _ = this.update(cx, |this, cx| {
-                let selected_path = this.selected.and_then(|i| this.clips.get(i)).map(|c| c.path.clone());
-                this.clips = clips;
-                this.selected = selected_path.and_then(|p| this.clips.iter().position(|c| c.path == p));
-                if this.selected.is_none() {
-                    this.trim = None;
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    fn select(&mut self, ix: usize, cx: &mut Context<Self>) {
-        let Some(clip) = self.clips.get(ix) else { return };
-        self.selected = Some(ix);
-        self.trim = Some(Trim { start: 0, end: clip.secs.max(1), thumb_start: None, thumb_end: None });
-        self.load_thumb(true, cx);
-        self.load_thumb(false, cx);
-        cx.notify();
-    }
-
-    fn load_thumb(&self, start: bool, cx: &mut Context<Self>) {
-        let (Some(clip), Some(trim)) = (self.selected.and_then(|i| self.clips.get(i)), self.trim.as_ref()) else {
-            return;
-        };
-        let path = clip.path.clone();
-        // End thumbnail shows the last frame kept, just before the end mark.
-        let pos = if start { trim.start as i64 * HNS } else { (trim.end as i64 * HNS - HNS / 10).max(0) };
-        cx.spawn(async move |this, cx| {
-            let pixels = cx
-                .background_spawn(async move {
-                    media::com_init();
-                    media::thumbnail(&path, pos, THUMB_W, THUMB_H).ok()
-                })
-                .await;
-            let image = pixels
-                .and_then(|p| image::RgbaImage::from_raw(THUMB_W, THUMB_H, p))
-                .map(|buf| Arc::new(RenderImage::new(vec![image::Frame::new(buf)])));
-            let _ = this.update(cx, |this, cx| {
-                if let Some(t) = this.trim.as_mut() {
-                    if start {
-                        t.thumb_start = image;
-                    } else {
-                        t.thumb_end = image;
-                    }
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-    }
-
-    fn set_mark(&mut self, second: u32, start: bool, cx: &mut Context<Self>) {
-        let Some(t) = self.trim.as_mut() else { return };
-        if start {
-            t.start = second.min(t.end.saturating_sub(1));
+fn title(path: &Path) -> String {
+    path.file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned()
+}
+fn date(name: &str) -> Option<String> {
+    let s = name.strip_prefix("Clip_")?.get(..19)?;
+    if !s.bytes().zip(b"0000-00-00_00-00-00").all(|(a, &b)| {
+        if b == b'0' {
+            a.is_ascii_digit()
         } else {
-            t.end = (second + 1).max(t.start + 1);
+            a == b
         }
-        self.load_thumb(start, cx);
-        cx.notify();
+    }) {
+        return None;
     }
-
-    fn export_trim(&mut self, cx: &mut Context<Self>) {
-        let (Some(clip), Some(t)) = (self.selected.and_then(|i| self.clips.get(i)), self.trim.as_ref()) else {
-            return;
+    Some(format!(
+        "{}/{} {}:{}",
+        &s[8..10],
+        &s[5..7],
+        &s[11..13],
+        &s[14..16]
+    ))
+}
+fn hotkey(k: &Keystroke) -> Option<String> {
+    let mut parts = vec![];
+    let m = k.modifiers;
+    if m.control {
+        parts.push("Ctrl")
+    }
+    if m.alt {
+        parts.push("Alt")
+    }
+    if m.shift {
+        parts.push("Shift")
+    }
+    if m.platform {
+        parts.push("Super")
+    }
+    let key = k.key.to_uppercase();
+    let function = key
+        .strip_prefix('F')
+        .and_then(|v| v.parse::<u8>().ok())
+        .is_some_and(|n| (1..=24).contains(&n));
+    if !function
+        && (parts.is_empty()
+            || matches!(
+                key.as_str(),
+                "" | "SHIFT" | "CTRL" | "CONTROL" | "ALT" | "SUPER"
+            ))
+    {
+        return None;
+    }
+    parts.push(&key);
+    let text = parts.join("+");
+    text.parse::<global_hotkey::hotkey::HotKey>()
+        .ok()
+        .map(|_| text)
+}
+#[derive(Default)]
+struct Clip {
+    path: PathBuf,
+    size: u64,
+    modified: Option<std::time::SystemTime>,
+    poster: Option<Picture>,
+    duration: i64,
+    loaded: bool,
+}
+struct Editor {
+    path: PathBuf,
+    line: Timeline,
+    bounds: Rc<Cell<Bounds<Pixels>>>,
+    strip: Vec<Picture>,
+    preview: Option<Picture>,
+    preview_task: Option<Task<()>>,
+    _strip_task: Option<Task<()>>,
+    busy: bool,
+    failed: bool,
+    playback: Option<Playback>,
+    /// Outcome of the last export, shown under the preview.
+    status: Option<Status>,
+}
+enum Status {
+    Exported(PathBuf, String),
+    Failed(String),
+}
+/// Opens Explorer with `path` selected.
+fn reveal(path: &Path, cx: &App) {
+    let mut arg = std::ffi::OsString::from("/select,");
+    arg.push(path.as_os_str());
+    if let Err(e) = std::process::Command::new("explorer.exe").arg(arg).spawn() {
+        notify(cx, e.to_string())
+    }
+}
+/// Dropping it stops the decoder threads and the frame task.
+struct Playback {
+    _player: crate::player::Player,
+    _task: Task<()>,
+}
+/// Active endpoints as (id, name), loaded when the options page opens.
+#[derive(Default)]
+struct AudioOptions {
+    outputs: Vec<(String, String)>,
+    inputs: Vec<(String, String)>,
+    loaded: bool,
+    error: Option<String>,
+    _task: Option<Task<()>>,
+}
+pub struct Library {
+    // shortcut: add a disk cache for thumbnails if the library gets large.
+    clips: Vec<Clip>,
+    loading: Option<Task<()>>,
+    editor: Option<Editor>,
+    options: Option<AudioOptions>,
+    focus: FocusHandle,
+    listening: bool,
+}
+impl Library {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+        let mut v = Self {
+            focus,
+            clips: vec![],
+            loading: None,
+            editor: None,
+            options: None,
+            listening: false,
         };
-        let src = clip.path.clone();
-        let out = src.with_file_name(format!("{}_trim.mp4", sys::timestamp_name("Clip")));
-        let (from, to) = (t.start as i64 * HNS, t.end as i64 * HNS);
-        self.status = "Export en cours…".into();
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_spawn(async move {
-                    media::com_init();
-                    let input = media::Input { reader: media::reader_from_path(&src)?, offset: 0 };
-                    media::remux(&[input], from, to, &out).map(|_| out)
-                })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                this.status = match result {
-                    Ok(out) => {
-                        let copied = sys::copy_file(&out);
-                        notify(cx, "Découpe prête", if copied { "Copiée dans le presse-papier" } else { "Enregistrée" });
-                        "Découpe exportée et copiée.".into()
-                    }
-                    Err(e) => format!("Échec de l'export : {e}").into(),
-                };
-                this.refresh(cx);
-                cx.notify();
-            });
-        })
-        .detach();
+        v.refresh(cx);
+        v
     }
-
-    fn on_key(&mut self, ev: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.capturing_key {
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        let files = cx.background_spawn(async {
+            let mut clips = vec![];
+            for entry in std::fs::read_dir(sys::folder())?.flatten() {
+                let p = entry.path();
+                if !p.extension().is_some_and(|x| x.eq_ignore_ascii_case("mp4"))
+                    || p.to_string_lossy().ends_with(".partial.mp4")
+                {
+                    continue;
+                }
+                if let Ok(m) = entry.metadata()
+                    && m.is_file()
+                {
+                    clips.push(Clip {
+                        path: p,
+                        size: m.len(),
+                        modified: m.modified().ok(),
+                        ..Default::default()
+                    });
+                }
+            }
+            clips.sort_by_key(|c| std::cmp::Reverse(c.modified));
+            Ok::<_, std::io::Error>(clips)
+        });
+        // The window owns this task. Decode one poster at a time, newest first.
+        self.loading = Some(cx.spawn(async move |this, cx| {
+            let result = files.await;
+            let Ok(queue) = this.update(cx, |v, cx| {
+                let mut clips = match result {
+                    Ok(c) => c,
+                    Err(e) => {
+                        notify(cx, e.to_string());
+                        return vec![];
+                    }
+                };
+                let mut old: HashMap<_, _> =
+                    v.clips.drain(..).map(|c| (c.path.clone(), c)).collect();
+                let mut queue = vec![];
+                for (i, c) in clips.iter_mut().enumerate() {
+                    if let Some(prev) = old.remove(&c.path)
+                        && prev.modified == c.modified
+                        && prev.size == c.size
+                        && prev.loaded
+                    {
+                        *c = prev
+                    } else {
+                        queue.push((i, c.path.clone()))
+                    }
+                }
+                v.clips = clips;
+                cx.notify();
+                queue
+            }) else {
+                return;
+            };
+            for (index, p) in queue {
+                let result = cx
+                    .background_spawn(async move {
+                        let _com = media::com_init().ok()?;
+                        let duration = media::duration(&p).ok()?.max(1);
+                        let poster = media::thumbnail(&p, HNS.min(duration / 2), 320, 180)
+                            .ok()
+                            .and_then(|b| picture(b, 320, 180));
+                        Some((duration, poster))
+                    })
+                    .await;
+                if this
+                    .update(cx, |v, cx| {
+                        if let Some(c) = v.clips.get_mut(index) {
+                            c.loaded = true;
+                            if let Some((d, p)) = result {
+                                c.duration = d;
+                                c.poster = p;
+                            }
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }));
+    }
+    fn configure(&mut self, change: impl FnOnce(&mut Config), cx: &mut Context<Self>) {
+        let s = cx.global_mut::<AppState>();
+        let mut cfg = s.cfg.clone();
+        change(&mut cfg);
+        if cfg.autostart != s.cfg.autostart
+            && let Err(e) = sys::set_autostart(cfg.autostart)
+        {
+            notify(cx, e.to_string());
             return;
         }
-        let k = &ev.keystroke;
-        if k.key == "escape" {
-            self.capturing_key = false;
-            cx.notify();
+        if let Err(e) = cfg.store() {
+            notify(cx, e.to_string());
             return;
         }
-        let m = &k.modifiers;
-        let is_fkey = k.key.len() > 1 && k.key.starts_with('f') && k.key[1..].parse::<u8>().is_ok();
-        if !(m.control || m.alt || m.shift || m.platform || is_fkey) {
-            self.status = "Ajoute Ctrl, Alt ou Shift (ou une touche F1–F24).".into();
-            cx.notify();
+        s.cfg = cfg.clone();
+        let _ = s.rec.send(Request::Settings(cfg));
+        cx.notify()
+    }
+    fn key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.listening {
+            if e.keystroke.key == "space" && !e.is_held && self.editor.is_some() {
+                cx.stop_propagation();
+                self.toggle_play(window, cx);
+            }
             return;
         }
-        let mut parts = Vec::new();
-        for (on, name) in [(m.control, "ctrl"), (m.alt, "alt"), (m.shift, "shift"), (m.platform, "super")] {
-            if on {
-                parts.push(name.to_string());
+        if e.is_held {
+            return;
+        }
+        cx.stop_propagation();
+        if e.keystroke.key != "escape" {
+            let Some(text) = hotkey(&e.keystroke) else {
+                notify(cx, "Utilisez un modificateur ou une touche F1 à F24");
+                return;
+            };
+            let s = cx.global::<AppState>();
+            if s.hotkeys.send(text).is_err() || sys::wake(s.thread, false).is_err() {
+                notify(cx, "Raccourci indisponible")
             }
         }
-        parts.push(k.key.clone());
-        let hotkey = parts.join("+");
-        let ok = cx.global::<AppState>().tray.set_hotkey(&hotkey);
-        if ok {
-            let state = cx.global_mut::<AppState>();
-            state.config.hotkey = hotkey.clone();
-            state.config.save();
-            self.status = format!("Raccourci : {}", pretty_hotkey(&hotkey)).into();
-        } else {
-            self.status = format!("{} est invalide ou déjà pris.", pretty_hotkey(&hotkey)).into();
-        }
-        self.capturing_key = false;
+        self.listening = false;
         cx.notify();
     }
-
-    fn change_setting(&mut self, f: impl FnOnce(&mut crate::config::Config), cx: &mut Context<Self>) {
-        let state = cx.global_mut::<AppState>();
-        f(&mut state.config);
-        state.config.save();
-        if let Some(r) = &state.recorder {
-            r.set_settings(state.config.bitrate_mbps, state.config.buffer_secs);
-        }
-        cx.notify();
-    }
-
-    fn render_clip(&self, ix: usize, clip: &Clip, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let selected = self.selected == Some(ix);
-        let path = clip.path.clone();
-        let path2 = clip.path.clone();
-        div()
-            .id(ix)
-            .flex()
-            .items_center()
-            .gap_2()
-            .p_2()
-            .rounded_md()
-            .bg(rgb(if selected { 0x3b3b55 } else { 0x27272a }))
-            .hover(|s| s.bg(rgb(0x34343c)))
-            .cursor_pointer()
-            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.select(ix, cx)))
+    fn header(&self, cx: &Context<Self>) -> Div {
+        let s = cx.global::<AppState>();
+        let c = &s.cfg;
+        let color = if s.active { GREEN } else { RED };
+        row()
+            .w_full()
+            .flex_none()
+            .h(px(60.))
+            .bg(rgb(PANEL))
+            .px(px(24.))
+            .gap(px(24.))
+            .border_b_1()
+            .border_color(rgb(CONTROL))
             .child(
                 div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .child(div().text_sm().child(clip.name.clone()))
-                    .child(div().text_xs().text_color(rgb(0xa1a1aa)).child(format!(
-                        "{} s · {:.1} Mo",
-                        clip.secs,
-                        clip.size as f64 / 1_000_000.0
-                    ))),
+                    .font_weight(FontWeight::BOLD)
+                    .text_size(px(21.))
+                    .child("Clipper"),
             )
-            .child(button(format!("copy{ix}"), "Copier").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                cx.stop_propagation();
-                this.status = if sys::copy_file(&path) { "Clip copié.".into() } else { "Copie impossible.".into() };
-                cx.notify();
-            })))
-            .child(button(format!("del{ix}"), "Suppr").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                cx.stop_propagation();
-                if sys::recycle(&path2) {
-                    this.status = "Clip mis à la corbeille.".into();
-                    if this.selected == Some(ix) {
-                        this.selected = None;
-                        this.trim = None;
-                    }
+            .child(div().h(px(22.)).w(px(1.)).bg(rgb(HOVER)))
+            .child(
+                row()
+                    .text_color(rgb(color))
+                    .child(div().size(px(8.)).rounded_full().bg(rgb(color)))
+                    .child(if s.active {
+                        "Buffer actif"
+                    } else {
+                        "Capture indisponible"
+                    }),
+            )
+            .child(
+                row()
+                    .child(keys(&c.hotkey))
+                    .child(format!("Clip {}s", c.buffer_secs)),
+            )
+    }
+    fn card(&self, i: usize, c: &Clip, width: f32, cx: &Context<Self>) -> AnyElement {
+        let name = title(&c.path);
+        let size = format!("{:.1}", c.size as f64 / 1_000_000.).replace('.', ",");
+        let mut meta = format!("Sur l’appareil  •  {size} Mo");
+        if let Some(d) = date(&name) {
+            meta.push_str(&format!("  •  {d}"))
+        }
+        let path = c.path.clone();
+        let remove = path.clone();
+        let poster = row()
+            .relative()
+            .justify_center()
+            .w_full()
+            .h(px(width * 9. / 16.))
+            .bg(rgb(0x222228))
+            .text_color(rgb(GRAY))
+            .map(|el| {
+                if let Some(p) = &c.poster {
+                    el.child(
+                        img(p.clone())
+                            .size_full()
+                            .rounded_t(px(10.))
+                            .object_fit(ObjectFit::Cover),
+                    )
+                } else {
+                    el.child(if c.loaded {
+                        "Aperçu indisponible"
+                    } else {
+                        "Chargement…"
+                    })
                 }
-                this.refresh(cx);
-            })))
+            })
+            .when(c.duration > 0, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .bottom(px(9.))
+                        .right(px(9.))
+                        .rounded(px(5.))
+                        .bg(rgba(0x060609dc))
+                        .text_color(rgb(0xffffff))
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .px(px(7.))
+                        .py(px(2.))
+                        .child(clock(c.duration + HNS / 2)),
+                )
+            });
+        column()
+            .w(px(width))
+            .flex_none()
+            .rounded(px(10.))
+            .overflow_hidden()
+            .bg(rgb(PANEL))
+            .child(
+                column()
+                    .id(("clip", i))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(0x222227)))
+                    .on_click(cx.listener(move |v, _, _, cx| v.edit(i, cx)))
+                    .child(poster)
+                    .child(
+                        column()
+                            .p(px(12.))
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(name),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(GRAY))
+                                    .child(meta),
+                            ),
+                    ),
+            )
+            .child(
+                row()
+                    .border_t_1()
+                    .border_color(rgb(CONTROL))
+                    .p(px(8.))
+                    .justify_between()
+                    .child(button(("copy", i), "Copier").on_click(cx.listener(
+                        move |_, _, _, cx| match sys::copy_file(&path) {
+                            Ok(()) => notify(cx, "Clip copié"),
+                            Err(e) => notify(cx, e.to_string()),
+                        },
+                    )))
+                    .child(
+                        button(("delete", i), "Supprimer")
+                            .bg(rgb(PANEL))
+                            .text_color(rgb(GRAY))
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                match sys::recycle(&remove) {
+                                    Ok(()) => v.refresh(cx),
+                                    Err(e) => notify(cx, e.to_string()),
+                                }
+                            })),
+                    ),
+            )
             .into_any_element()
     }
-
-    fn render_trim(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(t) = self.trim.as_ref() else {
-            return div().text_color(rgb(0xa1a1aa)).child("Sélectionne un clip pour le découper.");
-        };
-        let secs = self.selected.and_then(|i| self.clips.get(i)).map_or(1, |c| c.secs.max(1));
-        let thumb = |label: String, image: Option<Arc<RenderImage>>| {
-            div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(div().text_sm().child(label))
-                .child(match image {
-                    Some(i) => img(i).w(px(THUMB_W as f32)).h(px(THUMB_H as f32)).into_any_element(),
-                    None => div().w(px(THUMB_W as f32)).h(px(THUMB_H as f32)).bg(rgb(0x000000)).into_any_element(),
-                })
-        };
-        let bar = div().flex().h(px(28.)).w_full().gap(px(1.)).children((0..secs).map(|s| {
-            let inside = s >= t.start && s < t.end;
-            div()
-                .id(("sec", s as usize))
-                .flex_1()
-                .h_full()
-                .bg(rgb(if inside { 0x6366f1 } else { 0x3f3f46 }))
-                .hover(|st| st.opacity(0.8))
-                .cursor_pointer()
-                .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| this.set_mark(s, true, cx)))
-                .on_mouse_down(MouseButton::Right, cx.listener(move |this, _, _, cx| this.set_mark(s, false, cx)))
-        }));
-        div()
-            .flex()
-            .flex_col()
-            .gap_3()
+    fn grid(&self, width: f32, cx: &Context<Self>) -> AnyElement {
+        let available = width - 48.;
+        let cols = ((available + 16.) / 300.).floor().max(1.);
+        let card_width = ((available + 16.) / cols - 16.).floor().min(380.);
+        column()
+            .flex_1()
+            .min_h_0()
+            .child(
+                row()
+                    .flex_none()
+                    .h(px(72.))
+                    .px(px(24.))
+                    .justify_between()
+                    .child(
+                        column()
+                            .min_w_0()
+                            .gap(px(2.))
+                            .child(
+                                row()
+                                    .gap(px(12.))
+                                    .child(
+                                        div()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_size(px(20.))
+                                            .child("Mes clips"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(rgb(GRAY))
+                                            .child(self.clips.len().to_string()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(GRAY))
+                                    .child(format!("Enregistrés dans {}", sys::folder().display())),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .child(
+                                button("audio-options", "Options audio")
+                                    .on_click(cx.listener(|v, _, _, cx| v.open_options(cx))),
+                            )
+                            .child(button("folder", "Ouvrir le dossier").on_click(|_, _, cx| {
+                                if let Err(e) = std::process::Command::new("explorer.exe")
+                                    .arg(sys::folder())
+                                    .spawn()
+                                {
+                                    notify(cx, e.to_string())
+                                }
+                            })),
+                    ),
+            )
             .child(
                 div()
-                    .flex()
-                    .gap_3()
-                    .child(thumb(format!("Début : {} s", t.start), t.thumb_start.clone()))
-                    .child(thumb(format!("Fin : {} s", t.end), t.thumb_end.clone())),
-            )
-            .child(bar)
-            .child(div().text_xs().text_color(rgb(0xa1a1aa)).child(format!(
-                "Clic gauche = début, clic droit = fin. Durée gardée : {} s. Coupe précise à ~1 s, sans réencodage.",
-                t.end - t.start
-            )))
-            .child(
-                div().flex().child(
-                    button("export", "Exporter la découpe")
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.export_trim(cx))),
-                ),
-            )
-    }
-
-    fn render_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let cfg = cx.global::<AppState>().config.clone();
-        let stepper = |id: &'static str, label: String, dec: fn(&mut crate::config::Config), inc: fn(&mut crate::config::Config), cx: &mut Context<Self>| {
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(button(format!("{id}-"), "−").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.change_setting(dec, cx))))
-                .child(label)
-                .child(button(format!("{id}+"), "+").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.change_setting(inc, cx))))
-        };
-        div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_4()
-            .pt_3()
-            .border_t_1()
-            .border_color(rgb(0x3f3f46))
-            .child(stepper(
-                "buf",
-                format!("Buffer : {} s", cfg.buffer_secs),
-                |c| c.buffer_secs = c.buffer_secs.saturating_sub(5).max(5),
-                |c| c.buffer_secs = (c.buffer_secs + 5).min(300),
-                cx,
-            ))
-            .child(stepper(
-                "rate",
-                format!("Débit : {} Mb/s", cfg.bitrate_mbps),
-                |c| c.bitrate_mbps = c.bitrate_mbps.saturating_sub(1).max(1),
-                |c| c.bitrate_mbps = (c.bitrate_mbps + 1).min(50),
-                cx,
-            ))
-            .child(
-                button(
-                    "hotkey",
-                    if self.capturing_key {
-                        "Appuie sur une touche… (Échap annule)".to_string()
-                    } else {
-                        format!("Raccourci clip : {}", pretty_hotkey(&cfg.hotkey))
-                    },
-                )
-                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                    this.capturing_key = true;
-                    this.focus.focus(window, cx);
-                    cx.notify();
-                })),
-            )
-            .child(
-                button("autostart", format!("[{}] Démarrer avec Windows", if cfg.autostart { "x" } else { " " }))
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.change_setting(
-                            |c| {
-                                c.autostart = !c.autostart;
-                                sys::set_autostart(c.autostart);
-                            },
-                            cx,
+                    .id("scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .px(px(24.))
+                    .pb(px(24.))
+                    .child(
+                        div().flex().flex_wrap().gap(px(16.)).children(
+                            self.clips
+                                .iter()
+                                .enumerate()
+                                .map(|(i, c)| self.card(i, c, card_width, cx)),
+                        ),
+                    )
+                    .when(self.clips.is_empty(), |el| {
+                        el.child(
+                            column()
+                                .items_center()
+                                .pt(px(90.))
+                                .gap(px(16.))
+                                .text_color(rgb(GRAY))
+                                .child("Aucun clip pour le moment")
+                                .child(keys(&cx.global::<AppState>().cfg.hotkey)),
                         )
-                    })),
+                    }),
+            )
+            .child(self.settings(cx))
+            .into_any_element()
+    }
+    fn settings(&self, cx: &Context<Self>) -> Div {
+        let cfg = &cx.global::<AppState>().cfg;
+        let stepper = |buffer: bool, label: &'static str, value: String| {
+            let step = |delta: i32| {
+                button(
+                    (label, (delta + 1) as usize),
+                    if delta < 0 { "−" } else { "+" },
+                )
+                .w(px(28.))
+                .px_0()
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    v.configure(
+                        |c| {
+                            if buffer {
+                                c.buffer_secs =
+                                    (c.buffer_secs as i32 + delta * 5).clamp(5, 300) as _
+                            } else {
+                                c.bitrate = (c.bitrate as i32 + delta).clamp(1, 50) as _
+                            }
+                        },
+                        cx,
+                    )
+                }))
+            };
+            column()
+                .gap(px(6.))
+                .child(div().text_color(rgb(GRAY)).text_size(px(12.)).child(label))
+                .child(
+                    row()
+                        .child(step(-1))
+                        .child(div().min_w(px(54.)).text_center().child(value))
+                        .child(step(1)),
+                )
+        };
+        row()
+            .flex_none()
+            .flex_wrap()
+            .justify_between()
+            .gap(px(12.))
+            .px(px(24.))
+            .py(px(14.))
+            .bg(rgb(PANEL))
+            .border_t_1()
+            .border_color(rgb(CONTROL))
+            .child(stepper(true, "Buffer", format!("{} s", cfg.buffer_secs)))
+            .child(stepper(false, "Débit", format!("{} Mb/s", cfg.bitrate)))
+            .child(
+                column()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .text_color(rgb(GRAY))
+                            .text_size(px(12.))
+                            .child("Raccourci"),
+                    )
+                    .child(
+                        row()
+                            .h(px(32.))
+                            .id("capture-key")
+                            .cursor_pointer()
+                            .on_click(cx.listener(|v, _, w, cx| {
+                                v.focus.focus(w, cx);
+                                v.listening = true;
+                                cx.notify()
+                            }))
+                            .map(|el| {
+                                if self.listening {
+                                    el.text_color(rgb(GREEN)).child("Appuyez sur une touche…")
+                                } else {
+                                    el.child(keys(&cfg.hotkey))
+                                }
+                            }),
+                    ),
+            )
+            .child(
+                row()
+                    .id("startup")
+                    .cursor_pointer()
+                    .on_click(
+                        cx.listener(|v, _, _, cx| v.configure(|c| c.autostart = !c.autostart, cx)),
+                    )
+                    .child(
+                        row()
+                            .rounded_full()
+                            .w(px(36.))
+                            .h(px(20.))
+                            .px(px(3.))
+                            .bg(rgb(if cfg.autostart { GREEN } else { HOVER }))
+                            .when(cfg.autostart, |el| el.justify_end())
+                            .child(div().size(px(14.)).rounded_full().bg(rgb(if cfg.autostart {
+                                BG
+                            } else {
+                                0xffffff
+                            }))),
+                    )
+                    .child("Démarrer avec Windows"),
             )
     }
 }
-
-impl Render for MainView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let recording = cx.global::<AppState>().recorder.is_some();
-        let clips = self.clips.clone();
-        let rows: Vec<_> = clips.iter().enumerate().map(|(i, c)| self.render_clip(i, c, cx)).collect();
-        let list = div()
-            .id("clips")
-            .flex()
-            .flex_col()
-            .gap_1()
-            .w(px(380.))
-            .h_full()
-            .overflow_y_scroll()
-            .children(rows)
-            .when(self.clips.is_empty(), |d| {
-                d.child(div().text_color(rgb(0xa1a1aa)).child("Aucun clip. Appuie sur ton raccourci en jeu."))
-            });
-        div()
-            .key_context("Clipper")
+impl Render for Library {
+    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let width = w.viewport_size().width.as_f32();
+        column()
             .track_focus(&self.focus)
-            .on_key_down(cx.listener(Self::on_key))
-            .flex()
-            .flex_col()
+            .on_key_down(cx.listener(Self::key))
             .size_full()
-            .gap_3()
-            .p_4()
-            .bg(rgb(0x18181b))
-            .text_color(rgb(0xf4f4f5))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .child(div().text_xl().child("Clipper"))
-                    .child(div().text_sm().text_color(rgb(if recording { 0x4ade80 } else { 0xf87171 })).child(
-                        if recording { "● Buffer actif" } else { "● Capture indisponible" },
-                    ))
-                    .child(div().flex_1())
-                    .child(button("folder", "Ouvrir le dossier").on_click(|_: &ClickEvent, _, cx: &mut App| {
-                        cx.open_with_system(&clips_dir());
-                    })),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_h_0()
-                    .gap_4()
-                    .child(list)
-                    .child(div().flex_1().child(self.render_trim(cx))),
-            )
-            .child(div().text_sm().text_color(rgb(0xa1a1aa)).child(self.status.clone()))
-            .child(self.render_settings(cx))
+            .bg(rgb(BG))
+            .font_family("Segoe UI")
+            .text_size(px(14.))
+            .text_color(rgb(0xf5f5f7))
+            .child(self.header(cx))
+            .child(match (&self.options, &self.editor) {
+                (Some(o), _) => self.options_view(o, cx),
+                (None, Some(e)) => self.editor_view(e, width, cx),
+                (None, None) => self.grid(width, cx),
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Keystroke, date, hotkey};
+    #[test]
+    fn dates_require_a_clipper_name() {
+        assert_eq!(
+            date("Clip_2026-12-15_20-33-10_trim").as_deref(),
+            Some("15/12 20:33")
+        );
+        assert_eq!(date("gameplay"), None);
+        assert_eq!(date("Clip_épisode_2026-12-15_20-33-10"), None);
+    }
+    #[test]
+    fn shortcut_requires_a_modifier_or_function_key() {
+        let mut key = Keystroke {
+            key: "c".into(),
+            ..Default::default()
+        };
+        assert!(hotkey(&key).is_none());
+        key.modifiers.alt = true;
+        assert_eq!(hotkey(&key).as_deref(), Some("Alt+C"));
+        key.modifiers.alt = false;
+        key.key = "f8".into();
+        assert_eq!(hotkey(&key).as_deref(), Some("F8"));
     }
 }
