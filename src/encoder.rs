@@ -1,5 +1,5 @@
 use crate::media::*;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use windows::{
     Storage::Streams::InMemoryRandomAccessStream,
     Win32::{Graphics::Direct3D11::*, Media::MediaFoundation::*},
@@ -36,7 +36,7 @@ impl Encoder {
             let writer = MFCreateSinkWriterFromURL(windows::core::PCWSTR::null(), &bytes, &a)?;
             let out = ty(&MFMediaType_Video, &MFVideoFormat_H264)?;
             let input = ty(&MFMediaType_Video, &MFVideoFormat_ARGB32)?;
-            for (t, x, y) in [(&out, 1920, 1080), (&input, width, height)] {
+            for (t, x, y) in [(&out, width, height), (&input, width, height)] {
                 t.SetUINT64(&MF_MT_FRAME_SIZE, pair(x, y))?;
                 t.SetUINT64(&MF_MT_FRAME_RATE, pair(60, 1))?;
                 t.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pair(1, 1))?;
@@ -77,8 +77,8 @@ impl Encoder {
     pub fn push(&mut self, texture: &ID3D11Texture2D, pcm: &[u8; 3200]) -> Result<()> {
         unsafe {
             let t = self.frames * HNS / 60;
-            let surface = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, texture, 0, false)?;
-            let length = surface.cast::<IMF2DBuffer>()?.GetContiguousLength()?;
+            let surface = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, texture, 0, false).context("DXGISurfaceBuffer")?;
+            let length = surface.cast::<IMF2DBuffer>()?.GetContiguousLength().context("ContiguousLength")?;
             surface.SetCurrentLength(length)?;
             let b = MFCreateMemoryBuffer(3200)?;
             let mut ptr = std::ptr::null_mut();
@@ -91,7 +91,7 @@ impl Encoder {
                 s.AddBuffer(&buffer)?;
                 s.SetSampleTime(t)?;
                 s.SetSampleDuration((self.frames + 1) * HNS / 60 - t)?;
-                self.writer.WriteSample(idx, &s)?;
+                self.writer.WriteSample(idx, &s).with_context(|| format!("WriteSample stream {idx} frame {}", self.frames))?;
             }
             self.frames += 1;
             Ok(())
