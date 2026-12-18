@@ -65,8 +65,7 @@ impl Library {
         if line.head < line.start || line.head >= line.end - HNS / 20 {
             line.head = line.start;
         }
-        let (player, mut frames) =
-            crate::player::play(e.path.clone(), line.head, line.end, output);
+        let (player, mut frames) = crate::player::play(e.path.clone(), line.head, line.end, output);
         e.preview_task = None;
         let task = cx.spawn_in(window, async move |this, cx| {
             use futures::StreamExt;
@@ -183,6 +182,25 @@ impl Library {
         })
         .detach()
     }
+    pub(super) fn nudge(&mut self, right: bool, start: bool, end: bool, cx: &mut Context<Self>) {
+        let Some(e) = &mut self.editor else { return };
+        if e.busy || e.line.dragging() {
+            return;
+        }
+        e.playback = None;
+        let t = &mut e.line;
+        let (target, time) = if start {
+            (Target::Start, t.start)
+        } else if end {
+            (Target::End, t.end)
+        } else {
+            (Target::Head, t.head)
+        };
+        t.begin(target, time);
+        t.finish(time.saturating_add(if right { HNS / 10 } else { -HNS / 10 }));
+        self.preview(cx);
+        cx.notify();
+    }
     fn pointer(&mut self, x: Pixels, target: Option<Target>, up: bool, cx: &mut Context<Self>) {
         let Some(e) = &mut self.editor else { return };
         if e.busy || target.is_none() && !e.line.dragging() {
@@ -232,7 +250,7 @@ impl Library {
                 .bottom(px(4.))
                 .w(px(1.))
                 .h(px(if major { 10. } else { 5. }))
-                .bg(rgb(if major { 0x85858c } else { 0x4b4b52 }));
+                .bg(rgb(if major { self.ui.gray } else { self.ui.hover }));
             ticks = ticks.child(mark);
             if i % (stride * 2) == 0 {
                 ticks = ticks.child(
@@ -248,7 +266,7 @@ impl Library {
                         }))
                         .top(px(2.))
                         .text_size(px(12.))
-                        .text_color(rgb(GRAY))
+                        .text_color(rgb(self.ui.gray))
                         .child(clock(time)),
                 );
             }
@@ -263,7 +281,9 @@ impl Library {
                 .w(px(14.))
                 .h(px(68.))
                 .justify_center()
-                .bg(rgb(0xffffff))
+                .bg(rgb(0xffcf43))
+                .hover(|s| s.bg(rgb(0xffdf79)))
+                .shadow_sm()
                 .map(|el| {
                     if start {
                         el.rounded_l(px(7.))
@@ -279,7 +299,7 @@ impl Library {
                         v.pointer(ev.position.x, Some(target), false, cx)
                     }),
                 )
-                .child(div().w(px(2.)).h(px(15.)).rounded_full().bg(rgb(BG)))
+                .child(div().w(px(2.)).h(px(15.)).rounded_full().bg(rgb(0x392702)))
         };
         let strip = div()
             .relative()
@@ -287,7 +307,7 @@ impl Library {
             .h(px(68.))
             .rounded(px(7.))
             .overflow_hidden()
-            .bg(rgb(CONTROL))
+            .bg(rgb(self.ui.control))
             .child(
                 canvas(move |b, _, _| bounds.set(b), |_, _, _, _| {})
                     .absolute()
@@ -327,7 +347,7 @@ impl Library {
                     .w(relative(b - a))
                     .h_full()
                     .border_y_2()
-                    .border_color(rgb(0xffffff)),
+                    .border_color(rgb(0xffcf43)),
             );
         column()
             .relative()
@@ -351,7 +371,8 @@ impl Library {
                     .bottom_0()
                     .h(px(114.))
                     .w(px(2.))
-                    .bg(rgb(GREEN))
+                    .bg(rgb(0xff5353))
+                    .shadow_sm()
                     .child(
                         div()
                             .absolute()
@@ -359,13 +380,15 @@ impl Library {
                             .left(px(-4.))
                             .size(px(10.))
                             .rounded_full()
-                            .bg(rgb(GREEN)),
+                            .bg(rgb(0xff5353))
+                            .shadow_sm(),
                     ),
             )
     }
     pub(super) fn editor_view(&self, e: &Editor, width: f32, cx: &Context<Self>) -> AnyElement {
         let line = &e.line;
         column()
+            .bg(rgb(self.ui.bg))
             .flex_1()
             .min_h_0()
             .on_mouse_move(cx.listener(|v, ev: &MouseMoveEvent, _, cx| {
@@ -379,18 +402,19 @@ impl Library {
                     .h(px(60.))
                     .px(px(24.))
                     .gap(px(18.))
-                    .child(
-                        button("back", "←  Retour").on_click(cx.listener(|v, _, _, cx| {
+                    .child(self.ui.button("back", "←  Retour").on_click(cx.listener(
+                        |v, _, _, cx| {
                             if !v.editor.as_ref().is_some_and(|e| e.busy) {
                                 v.editor = None;
                                 cx.notify()
                             }
-                        })),
-                    )
+                        },
+                    )))
                     .child(
                         div()
                             .truncate()
                             .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(16.))
                             .child(title(&e.path)),
                     ),
             )
@@ -398,13 +422,22 @@ impl Library {
                 row()
                     .min_h_0()
                     .flex_1()
+                    .mx(px(24.))
+                    .rounded(px(16.))
+                    .overflow_hidden()
                     .bg(rgb(0x070708))
+                    .shadow_sm()
                     .justify_center()
                     .map(|el| {
                         if let Some(p) = &e.preview {
-                            el.child(img(p.clone()).size_full().object_fit(ObjectFit::Contain))
+                            el.child(
+                                img(p.clone())
+                                    .size_full()
+                                    .rounded(px(16.))
+                                    .object_fit(ObjectFit::Contain),
+                            )
                         } else {
-                            el.text_color(rgb(GRAY)).child(if e.failed {
+                            el.text_color(rgb(0xc4cbd6)).child(if e.failed {
                                 "Aperçu indisponible"
                             } else {
                                 "Chargement…"
@@ -417,30 +450,40 @@ impl Library {
                     .px(px(24.))
                     .flex_none()
                     .h(px(62.))
+                    .gap(px(6.))
                     .justify_between()
                     .child(
                         row()
-                            .gap(px(14.))
+                            .gap(px(9.))
                             .child(
-                                button(
-                                    "play",
-                                    if e.playback.is_some() { "❚❚  Pause" } else { "▶  Lire" },
-                                )
-                                .w(px(96.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .on_click(cx.listener(|v, _, w, cx| v.toggle_play(w, cx))),
+                                self.ui
+                                    .button(
+                                        "play",
+                                        if e.playback.is_some() {
+                                            "❚❚  Pause"
+                                        } else {
+                                            "▶  Lire"
+                                        },
+                                    )
+                                    .w(px(96.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .on_click(cx.listener(|v, _, w, cx| v.toggle_play(w, cx))),
                             )
-                            .child(div().text_color(rgb(GREEN)).child(precise(line.head)))
                             .child(
                                 div()
-                                    .text_color(rgb(GRAY))
+                                    .text_color(rgb(self.ui.accent))
+                                    .child(precise(line.head)),
+                            )
+                            .child(
+                                div()
+                                    .text_color(rgb(self.ui.gray))
                                     .child(format!("/  {}", clock(line.duration))),
                             ),
                     )
                     .child(
                         row()
                             .text_size(px(13.))
-                            .text_color(rgb(GRAY))
+                            .text_color(rgb(self.ui.gray))
                             .child(format!(
                                 "{}   →   {}",
                                 precise(line.start),
@@ -448,22 +491,24 @@ impl Library {
                             )),
                     )
                     .child(
-                        button(
-                            "export",
-                            if e.busy {
-                                "Export en cours…"
-                            } else {
-                                "Exporter la découpe"
-                            },
-                        )
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .on_click(cx.listener(|v, _, _, cx| v.export_trim(cx))),
+                        self.ui
+                            .primary(
+                                "export",
+                                if e.busy {
+                                    "Export en cours…"
+                                } else {
+                                    "Exporter la découpe"
+                                },
+                            )
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .when(e.busy, |s| s.opacity(0.65).cursor_default())
+                            .on_click(cx.listener(|v, _, _, cx| v.export_trim(cx))),
                     ),
             )
             .when_some(e.status.as_ref(), |el, status| {
                 let (color, text, out) = match status {
-                    Status::Exported(out, text) => (GREEN, text.clone(), Some(out.clone())),
-                    Status::Failed(text) => (RED, text.clone(), None),
+                    Status::Exported(out, text) => (self.ui.green, text.clone(), Some(out.clone())),
+                    Status::Failed(text) => (self.ui.red, text.clone(), None),
                 };
                 el.child(
                     row()
@@ -474,7 +519,8 @@ impl Library {
                         .child(div().flex_1().truncate().text_color(rgb(color)).child(text))
                         .when_some(out, |el, out| {
                             el.child(
-                                button("reveal", "Afficher dans l’Explorateur")
+                                self.ui
+                                    .button("reveal", "Afficher dans l’Explorateur")
                                     .on_click(move |_, _, cx| reveal(&out, cx)),
                             )
                         }),
@@ -484,11 +530,26 @@ impl Library {
                 div()
                     .flex_none()
                     .px(px(36.))
-                    .pt(px(16.))
-                    .pb(px(24.))
-                    .border_t_1()
-                    .border_color(rgb(CONTROL))
-                    .child(self.ruler(e, width - 72., cx)),
+                    .pt(px(10.))
+                    .pb(px(16.))
+                    .bg(rgb(self.ui.panel))
+                    .child(self.ruler(e, width - 72., cx))
+                    .child(
+                        row()
+                            .mt(px(10.))
+                            .justify_between()
+                            .text_size(px(12.))
+                            .text_color(rgb(self.ui.gray))
+                            .child(
+                                "← →   Lecture ±0,1 s     ·     Maj   Début     ·     Ctrl   Fin",
+                            )
+                            .child(
+                                div().font_weight(FontWeight::SEMIBOLD).child(format!(
+                                    "Sélection  {}",
+                                    precise(line.end - line.start)
+                                )),
+                            ),
+                    ),
             )
             .into_any_element()
     }
