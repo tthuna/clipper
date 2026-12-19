@@ -99,38 +99,6 @@ Errors are logged to `%APPDATA%\Clipper\clipper.log`.
 
 ---
 
-## Testing
-
-```powershell
-# Unit tests
-cargo test --locked
-
-# Debug build, unit tests and release build
-.\scripts\Verify.ps1
-
-# Same, plus a real capture test, then launch Clipper
-.\scripts\Verify.ps1 -Record -Launch
-```
-
-> [!WARNING]
-> `-Record` captures your real screen and sound for 13 seconds and leaves the MP4 files in a temporary folder. Close sensitive windows first.
-
-With `ffmpeg` and `ffprobe` on `PATH`, `-Record` also decodes the files and checks that audio and video durations differ by 50 ms at most. This check expects a 1920 × 1080 primary monitor. Clipper itself needs neither tool.
-
-The other ignored tests are manual diagnostics. Most read a clip from `CLIPPER_TEST_CLIP`, and `trim_file` writes to `CLIPPER_TEST_OUT`.
-
-To capture the interface, run one of these, then bring Clipper to the front within five seconds:
-
-```powershell
-# Library
-.\scripts\Window.ps1 grid
-
-# Editor, with a clip already open
-.\scripts\Window.ps1 editor
-```
-
----
-
 ## Building
 
 ```powershell
