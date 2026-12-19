@@ -1,6 +1,6 @@
 <div align="center">
 
-<h1><img src="./logo/banner-white.png" alt="Clipper" width="100%" /></h1>
+<h1><img src="./logo/banner-white-animated.svg" alt="Clipper" width="100%" /></h1>
 
 **Native Windows 11 replay recorder that saves the last moments of your screen with one shortcut.**
 
