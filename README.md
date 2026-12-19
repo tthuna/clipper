@@ -28,48 +28,6 @@
 
 ---
 
-## Architecture
-
-Clipper is a single Rust process built on [GPUI](https://www.gpui.rs). One thread captures and encodes the screen, short-lived workers prepare and finalize segments, and saving and trimming share the same remuxer, which copies compressed samples instead of encoding them again.
-
-```mermaid
-flowchart LR
-    M[Primary monitor] --> R[Recording thread]
-    S[System audio] --> X[48 kHz mix]
-    I[Microphone] --> X
-    X --> R
-    R --> E[H.264 + AAC encoder]
-    E --> B[(Segments in memory)]
-    B -->|Alt+C| U[Remuxer]
-    U --> C[MP4 clip]
-    C --> T[Clip editor]
-    T -->|Export| U
-```
-
-```
-clipper/
-├── src/
-│   ├── main.rs          # Entry point: config, app state, events, log file
-│   ├── recorder.rs      # Screen capture loop and rolling segment buffer
-│   ├── encoder.rs       # Media Foundation writer, 60 fps H.264 and AAC in memory
-│   ├── audio.rs         # WASAPI loopback and microphone, device list
-│   ├── pcm.rs           # Sample placement on the timeline and mixing
-│   ├── media.rs         # MP4 reading, thumbnails and the shared remuxer
-│   ├── player.rs        # Clip playback, video and sound in step
-│   ├── scrub.rs         # Frame previews while dragging the timeline
-│   ├── sys.rs           # Tray, global shortcut, clipboard, autostart, single instance
-│   ├── ui.rs            # Library window, title bar and keyboard input
-│   └── ui/              # Theme and motion, editor, settings, timeline
-├── scripts/
-│   ├── Verify.ps1       # Debug build, tests, optional capture check, release build
-│   └── Window.ps1       # Captures the Clipper window to a PNG
-├── logo/                # Banners, icon and symbol
-├── build.rs             # Embeds the icon in the executable
-└── Cargo.toml
-```
-
----
-
 ## Getting Started
 
 ### Prerequisites
