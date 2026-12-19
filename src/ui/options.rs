@@ -49,14 +49,14 @@ impl Library {
         } else {
             (&options.outputs, 0)
         };
-        let mut choices = vec![(String::new(), "Réglage Windows par défaut".to_string())];
+        let mut choices = vec![(String::new(), "Windows default".to_string())];
         choices.extend(devices.iter().cloned());
         // Keep a chosen device visible even while it is unplugged.
         if !selected.is_empty() && selected != OFF && !devices.iter().any(|(id, _)| id == selected)
         {
-            choices.push((selected.to_string(), "Appareil déconnecté".to_string()));
+            choices.push((selected.to_string(), "Device disconnected".to_string()));
         }
-        choices.push((OFF.to_string(), "Désactivé".to_string()));
+        choices.push((OFF.to_string(), "Off".to_string()));
         column()
             .gap(px(4.))
             .children(choices.into_iter().enumerate().map(|(i, (id, name))| {
@@ -72,7 +72,7 @@ impl Library {
                             .text_color(rgb(self.ui.accent))
                             .font_weight(FontWeight::SEMIBOLD)
                     })
-                    .when(name == "Appareil déconnecté", |s| {
+                    .when(name == "Device disconnected", |s| {
                         s.text_color(rgb(self.ui.red))
                     })
                     .child(
@@ -149,8 +149,8 @@ impl Library {
             .surface()
             .child(
                 self.setting(
-                    "Raccourci de clip",
-                    "Fonctionne aussi pendant que vous jouez.",
+                    "Clip shortcut",
+                    "Also works while you play.",
                 )
                 .child(
                     row()
@@ -162,9 +162,9 @@ impl Library {
                                 .button(
                                     "capture-key",
                                     if self.listening {
-                                        "Appuyez sur une touche…"
+                                        "Press a key…"
                                     } else {
-                                        "Modifier"
+                                        "Change"
                                     },
                                 )
                                 .when(self.listening, |el| {
@@ -181,8 +181,8 @@ impl Library {
             .child(line())
             .child(
                 self.setting(
-                    "Durée du clip",
-                    "Temps de jeu conservé avant l’appui sur le raccourci.",
+                    "Clip duration",
+                    "Gameplay kept from before you press the shortcut.",
                 )
                 .child(self.stepper(
                     "buffer",
@@ -194,8 +194,8 @@ impl Library {
             .child(line())
             .child(
                 self.setting(
-                    "Débit vidéo",
-                    "Plus il est élevé, plus l’image est nette et le fichier lourd.",
+                    "Video bitrate",
+                    "Higher values give a sharper picture and a larger file.",
                 )
                 .child(self.stepper(
                     "bitrate",
@@ -212,7 +212,7 @@ impl Library {
         if !o.loaded {
             return div()
                 .text_color(rgb(self.ui.gray))
-                .child("Recherche des appareils…");
+                .child("Looking for devices…");
         }
         let group = |label, help: &'static str, list: Div| {
             self.ui
@@ -223,53 +223,66 @@ impl Library {
         column()
             .gap(px(16.))
             .child(group(
-                "Sortie audio",
-                "Pour la capture du son du PC et la lecture des clips.",
+                "Audio output",
+                "Used to record PC sound and play clips.",
                 self.device_list(o, false, &cfg.output_device, cx),
             ))
             .child(group(
-                "Entrée micro",
-                "Votre voix sera mixée avec le son du PC.",
+                "Microphone",
+                "Your voice is mixed with the PC sound.",
                 self.device_list(o, true, &cfg.input_device, cx),
             ))
     }
     fn general_section(&self, cfg: &Config, cx: &Context<Self>) -> Div {
-        self.ui.surface().child(
+        let startup = self
+            .ui
+            .interactive(
+                self.setting(
+                    "Start with Windows",
+                    "Clipper starts when you sign in.",
+                )
+                .id("startup")
+                .rounded(px(15.)),
+            )
+            .on_click(
+                cx.listener(|v, _, _, cx| v.configure(|c| c.autostart = !c.autostart, cx)),
+            )
+            .child(
+                row()
+                    .flex_none()
+                    .rounded_full()
+                    .w(px(40.))
+                    .h(px(24.))
+                    .px(px(3.))
+                    .bg(rgb(if cfg.autostart {
+                        self.ui.accent
+                    } else {
+                        0x5c5c5c
+                    }))
+                    .child(
+                        div()
+                            .relative()
+                            .left(px(16. * self.ui.knob))
+                            .size(px(18.))
+                            .rounded_full()
+                            .shadow_sm()
+                            .bg(rgb(if cfg.autostart { 0x050505 } else { 0xffffff })),
+                    ),
+            );
+        let swatches = design::ACCENTS.into_iter().enumerate().map(|(i, (name, color))| {
             self.ui
-                .interactive(
-                    self.setting(
-                        "Démarrer avec Windows",
-                        "Clipper se lance à l’ouverture de votre session.",
-                    )
-                    .id("startup")
-                    .rounded(px(15.)),
-                )
-                .on_click(
-                    cx.listener(|v, _, _, cx| v.configure(|c| c.autostart = !c.autostart, cx)),
-                )
-                .child(
-                    row()
-                        .flex_none()
-                        .rounded_full()
-                        .w(px(40.))
-                        .h(px(24.))
-                        .px(px(3.))
-                        .bg(rgb(if cfg.autostart {
-                            self.ui.accent
-                        } else {
-                            0x5c5c5c
-                        }))
-                        .child(
-                            div()
-                                .relative()
-                                .left(px(16. * self.ui.knob))
-                                .size(px(18.))
-                                .rounded_full()
-                                .shadow_sm()
-                                .bg(rgb(if cfg.autostart { 0x050505 } else { 0xffffff })),
-                        ),
-                ),
-        )
+                .swatch(("accent", i), color, color == self.ui.accent)
+                .on_click(cx.listener(move |v, _, _, cx| v.configure(|c| c.accent = name.into(), cx)))
+        });
+        self.ui
+            .surface()
+            .child(startup)
+            .child(div().h(px(1.)).mx(px(20.)).bg(rgb(self.ui.control)))
+            .child(self.setting(
+                "Accent color",
+                "Used for the logo, selections, timeline and main buttons.",
+            ))
+            .child(row().flex_wrap().gap(px(10.)).px(px(20.)).pb(px(20.)).children(swatches))
     }
     pub(super) fn options_view(
         &self,
@@ -304,7 +317,7 @@ impl Library {
         let (heading, content) = match o.section {
             Section::Capture => ("Capture", self.capture_section(cfg, cx)),
             Section::Audio => ("Audio", self.audio_section(o, cfg, cx)),
-            Section::General => ("Général", self.general_section(cfg, cx)),
+            Section::General => ("General", self.general_section(cfg, cx)),
         };
         row()
             .items_start()
@@ -327,11 +340,11 @@ impl Library {
                             .pb(px(16.))
                             .font_weight(FontWeight::BOLD)
                             .text_size(px(20.))
-                            .child("Réglages"),
+                            .child("Settings"),
                     )
                     .child(tab(Section::Capture, "tab-capture", "\u{e714}", "Capture"))
                     .child(tab(Section::Audio, "tab-audio", "\u{e767}", "Audio"))
-                    .child(tab(Section::General, "tab-general", "\u{e770}", "Général")),
+                    .child(tab(Section::General, "tab-general", "\u{e770}", "General")),
             )
             .child(
                 div()

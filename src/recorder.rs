@@ -6,11 +6,12 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use std::{
+    cell::RefCell,
     collections::VecDeque,
     path::PathBuf,
     sync::{Arc, mpsc::*},
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use windows::{
     Foundation::TimeSpan,
@@ -36,7 +37,7 @@ pub fn save(tx: &Sender<Request>, path: PathBuf) -> Result<()> {
     let (s, r) = channel();
     tx.send(Request::Save(path, s))
         .map_err(|_| anyhow::anyhow!("Capture unavailable"))?;
-    r.recv()?
+    r.recv().context("Capture unavailable")?
 }
 type Pending = JoinHandle<Result<Arc<Segment>>>;
 fn collect(
@@ -63,7 +64,41 @@ fn collect(
     }
     Ok(())
 }
-pub fn record(rx: Receiver<Request>, mut cfg: Config, ready: impl FnOnce()) -> Result<()> {
+/// Records until `Stop`. A GPU driver reset or a display change makes `record`
+/// fail: report it, then start again with the latest settings.
+pub fn run(rx: Receiver<Request>, mut cfg: Config, status: impl Fn(Result<()>)) {
+    let last = RefCell::new(String::new());
+    loop {
+        let result = record(&rx, &mut cfg, || {
+            last.borrow_mut().clear();
+            status(Ok(()))
+        });
+        let Err(e) = result else { return };
+        // The same error on every attempt is reported once.
+        let text = e.to_string();
+        if last.replace(text.clone()) != text {
+            status(Err(e))
+        }
+        if !wait(&rx, &mut cfg, Duration::from_secs(5)) {
+            return;
+        }
+    }
+}
+/// Answers requests while nothing records. False: stop for good.
+fn wait(rx: &Receiver<Request>, cfg: &mut Config, delay: Duration) -> bool {
+    let end = Instant::now() + delay;
+    loop {
+        match rx.recv_timeout(end.saturating_duration_since(Instant::now())) {
+            Ok(Request::Save(_, s)) => {
+                let _ = s.send(Err(anyhow::anyhow!("Capture unavailable")));
+            }
+            Ok(Request::Settings(c)) => *cfg = c,
+            Ok(Request::Stop) | Err(RecvTimeoutError::Disconnected) => return false,
+            Err(RecvTimeoutError::Timeout) => return true,
+        }
+    }
+}
+pub fn record(rx: &Receiver<Request>, cfg: &mut Config, ready: impl FnOnce()) -> Result<()> {
     unsafe {
         let _com = media::com_init()?;
         let (mut device, mut context) = (None, None);
@@ -123,7 +158,7 @@ pub fn record(rx: Receiver<Request>, mut cfg: Config, ready: impl FnOnce()) -> R
         let mut jobs = VecDeque::new();
         let mut history = VecDeque::new();
         let mut textures: Vec<ID3D11Texture2D> = Vec::with_capacity(8);
-        let mut audio = Audio::new(&cfg);
+        let mut audio = Audio::new(cfg);
         session.StartCapture()?;
         let mut frame = 0i64;
         let mut origin = audio::now()?;
@@ -148,7 +183,7 @@ pub fn record(rx: Receiver<Request>, mut cfg: Config, ready: impl FnOnce()) -> R
                     }
                     Ok(Request::Settings(c)) => {
                         audio.configure(&c);
-                        cfg = c
+                        *cfg = c
                     }
                     Ok(Request::Save(p, s)) => {
                         pending_save = Some((p, s));
@@ -241,5 +276,26 @@ pub fn record(rx: Receiver<Request>, mut cfg: Config, ready: impl FnOnce()) -> R
                 });
             }
         }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn waiting_refuses_saves_keeps_settings_and_stops() {
+        let (tx, rx) = channel();
+        let (reply, answer) = channel();
+        let mut cfg = Config::default();
+        let changed = Config {
+            buffer_secs: 45,
+            ..Config::default()
+        };
+        tx.send(Request::Settings(changed)).unwrap();
+        tx.send(Request::Save(PathBuf::new(), reply)).unwrap();
+        assert!(wait(&rx, &mut cfg, Duration::ZERO));
+        assert_eq!(cfg.buffer_secs, 45);
+        assert!(answer.recv().unwrap().is_err());
+        tx.send(Request::Stop).unwrap();
+        assert!(!wait(&rx, &mut cfg, Duration::from_secs(60)));
     }
 }

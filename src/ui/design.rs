@@ -106,7 +106,6 @@ impl Spring {
 }
 
 pub(super) struct Motion {
-    page: Spring,
     switch: Spring,
     last: Instant,
     checked: Instant,
@@ -117,7 +116,6 @@ impl Motion {
         let prefs = Preferences::read();
         Self::backdrop(w, prefs);
         Self {
-            page: Spring::new(false),
             switch: Spring::new(startup),
             last: Instant::now(),
             checked: Instant::now(),
@@ -131,7 +129,7 @@ impl Motion {
             WindowBackgroundAppearance::Opaque
         });
     }
-    pub fn update(&mut self, w: &Window, detail: bool, startup: bool) -> Theme {
+    pub fn update(&mut self, w: &Window, startup: bool, accent: &str) -> Theme {
         let now = Instant::now();
         if now.duration_since(self.checked).as_secs() >= 1 {
             let prefs = Preferences::read();
@@ -147,15 +145,31 @@ impl Motion {
             1.
         };
         self.last = now;
-        let moving = self.page.advance(detail, dt, 0.36);
-        if self.switch.advance(startup, dt, 0.30) || moving {
+        if self.switch.advance(startup, dt, 0.30) {
             w.request_animation_frame();
         }
-        let mut theme = Theme::new(self.prefs);
-        theme.offset = 16. * (detail as u8 as f32 - self.page.value);
+        let mut theme = Theme::new(self.prefs, accent);
         theme.knob = self.switch.value;
         theme
     }
+}
+
+/// Accent colors of the settings, all light enough for dark text. The first is the default.
+pub(super) const ACCENTS: [(&str, u32); 8] = [
+    ("Lime", 0xc8f23a),
+    ("Green", 0x4ade80),
+    ("Cyan", 0x4dd8e6),
+    ("Blue", 0x6aa8ff),
+    ("Violet", 0xb18cff),
+    ("Pink", 0xff8ac4),
+    ("Orange", 0xffa04d),
+    ("Yellow", 0xffd84d),
+];
+/// `color` darkened to `percent` of its brightness.
+pub(super) fn shade(color: u32, percent: u32) -> u32 {
+    [16, 8, 0]
+        .iter()
+        .fold(0, |c, s| c | ((color >> s & 0xff) * percent / 100) << s)
 }
 
 #[derive(Clone, Copy)]
@@ -171,17 +185,17 @@ pub(super) struct Theme {
     pub red: u32,
     pub accent: u32,
     pub tint: u32,
-    pub offset: f32,
     pub knob: f32,
     pub contrast: bool,
     glass: bool,
-    motion: bool,
+    pub motion: bool,
 }
 
 impl Theme {
     // Dark only: the library is a screening room for footage, so the UI stays out of the picture.
-    pub fn new(prefs: Preferences) -> Self {
+    pub fn new(prefs: Preferences, accent: &str) -> Self {
         let ink = 0xffffff;
+        let accent = ACCENTS.iter().find(|a| a.0 == accent).unwrap_or(&ACCENTS[0]).1;
         Self {
             bg: 0x050505,
             rail: 0x0e0e0e,
@@ -192,9 +206,8 @@ impl Theme {
             gray: if prefs.contrast { ink } else { 0xa6a6a6 },
             green: 0x7be26b,
             red: 0xff8080,
-            accent: 0xc8f23a,
-            tint: 0x232b0c,
-            offset: 0.,
+            accent,
+            tint: shade(accent, 18),
             knob: 0.,
             contrast: prefs.contrast,
             glass: prefs.glass,
@@ -265,11 +278,13 @@ impl Theme {
         label: impl Into<SharedString>,
     ) -> Stateful<Div> {
         Self {
-            hover: 0xdcdcdc,
+            hover: shade(self.accent, 86),
+            // The focus ring must stand out from the accent fill.
+            accent: self.ink,
             ..self
         }
         .button(id, label)
-        .bg(rgb(0xffffff))
+        .bg(rgb(self.accent))
         .text_color(rgb(0x050505))
         .font_weight(FontWeight::SEMIBOLD)
     }
@@ -282,7 +297,8 @@ impl Theme {
         primary: bool,
     ) -> Stateful<Div> {
         let theme = Self {
-            hover: if primary { 0xdcdcdc } else { self.hover },
+            hover: if primary { shade(self.accent, 86) } else { self.hover },
+            accent: if primary { self.ink } else { self.accent },
             ..self
         };
         theme.feedback(
@@ -292,11 +308,27 @@ impl Theme {
                 .flex_none()
                 .size(px(size))
                 .rounded_full()
-                .bg(rgb(if primary { 0xffffff } else { self.control }))
+                .bg(rgb(if primary { self.accent } else { self.control }))
                 .when(primary, |s| s.text_color(rgb(0x050505)))
                 .child(symbol(glyph).text_size(px(size * 0.42))),
             false,
         )
+    }
+    /// Round color choice, checked when it is the current one.
+    pub fn swatch(self, id: impl Into<ElementId>, color: u32, selected: bool) -> Stateful<Div> {
+        Self {
+            hover: shade(color, 86),
+            accent: self.ink,
+            ..self
+        }
+        .interactive(row().id(id))
+        .justify_center()
+        .flex_none()
+        .size(px(32.))
+        .rounded_full()
+        .bg(rgb(color))
+        .text_color(rgb(0x050505))
+        .when(selected, |s| s.child(symbol("\u{e73e}").text_size(px(14.))))
     }
     pub fn keys(self, text: &str) -> Div {
         row().gap(px(4.)).children(text.split('+').map(|k| {
@@ -316,7 +348,21 @@ impl Theme {
 
 #[cfg(test)]
 mod tests {
-    use super::Spring;
+    use super::{ACCENTS, Spring, shade};
+    #[test]
+    fn accents_keep_dark_text_readable() {
+        let luminance = |color: u32| {
+            let channel = |s: u32| ((color >> s & 0xff) as f32 / 255.).powf(2.2);
+            0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
+        };
+        for (name, color) in ACCENTS {
+            for fill in [color, shade(color, 86)] {
+                let contrast = (luminance(fill) + 0.05) / (luminance(0x050505) + 0.05);
+                assert!(contrast >= 4.5, "{name}: {contrast}");
+            }
+        }
+        assert_eq!(shade(0xff8040, 50), 0x7f4020);
+    }
     #[test]
     fn spring_reverses_without_a_jump_and_settles() {
         let mut s = Spring::new(false);

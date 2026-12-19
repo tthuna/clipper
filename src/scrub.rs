@@ -3,7 +3,7 @@
 // open and decodes the exact 720p frame for the latest requested position.
 use crate::{
     media::{self, VIDEO},
-    player::{H, W},
+    player::{H, W, yield_to_playback},
 };
 use anyhow::{Context, Result};
 use futures::channel::mpsc;
@@ -79,6 +79,7 @@ fn build(path: &Path, step: i64, shared: &Shared, proxy: &Proxy) -> Result<()> {
     let r = media::video_reader(path, DW, DH)?;
     let mut next = 0;
     while let Some((_, time, s)) = media::next(&r, VIDEO)? {
+        yield_to_playback();
         if shared.0.lock().unwrap().stop {
             break;
         }
@@ -107,6 +108,7 @@ fn run(path: &Path, shared: &Shared, tx: &mut mpsc::Sender<(i64, Vec<u8>)>) -> R
         media::seek(&r, pos)?;
         let mut last = None;
         while let Some((_, time, s)) = media::next(&r, VIDEO)? {
+            yield_to_playback();
             last = Some(s);
             // A newer request makes this frame useless: abandon the decode.
             if time >= pos || shared.0.lock().unwrap().pos.is_some() {

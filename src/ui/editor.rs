@@ -12,9 +12,9 @@ impl Library {
             notify(
                 cx,
                 if c.loaded {
-                    "Durée indisponible"
+                    "Duration unavailable"
                 } else {
-                    "Chargement du clip…"
+                    "Loading clip…"
                 },
             );
             return;
@@ -130,7 +130,10 @@ impl Library {
         if line.head < line.start || line.head >= line.end - HNS / 20 {
             line.head = line.start;
         }
-        let (player, mut frames) = crate::player::play(e.path.clone(), line.head, line.end, output);
+        // A frame still being decoded must not replace the paused image later.
+        e.want = None;
+        let (player, mut frames) =
+            crate::player::play(e.path.clone(), line.head, line.end, Some(output));
         let task = cx.spawn_in(window, async move |this, cx| {
             use futures::StreamExt;
             while let Some((time, bytes)) = frames.next().await {
@@ -196,12 +199,12 @@ impl Library {
                         .to_string_lossy()
                         .into_owned();
                     let text = match copied {
-                        Ok(()) => format!("Exporté et copié : {name}"),
-                        Err(err) => format!("Exporté : {name} (copie impossible : {err})"),
+                        Ok(()) => format!("Exported and copied: {name}"),
+                        Err(err) => format!("Exported: {name} (copy failed: {err})"),
                     };
                     Status::Exported(out, text)
                 }
-                Err(err) => Status::Failed(format!("Échec de l’export : {err:#}")),
+                Err(err) => Status::Failed(format!("Export failed: {err:#}")),
             };
             cx.update(|cx| {
                 notify(
@@ -355,7 +358,7 @@ impl Library {
                 .h(px(68.))
                 .justify_center()
                 .bg(rgb(self.ui.accent))
-                .hover(|s| s.bg(rgb(0xdcf86f)))
+                .hover(|s| s.bg(rgb(design::shade(self.ui.accent, 86))))
                 .shadow_sm()
                 .map(|el| {
                     if start {
@@ -372,7 +375,7 @@ impl Library {
                         v.pointer(ev.position.x, Some(target), false, w, cx)
                     }),
                 )
-                .child(div().w(px(2.)).h(px(15.)).rounded_full().bg(rgb(0x1c2400)))
+                .child(div().w(px(2.)).h(px(15.)).rounded_full().bg(rgb(self.ui.tint)))
         };
         let strip = div()
             .relative()
@@ -515,11 +518,11 @@ impl Library {
                                 row()
                                     .h(px(28.))
                                     .justify_between()
-                                    .child(heading("Découpe"))
+                                    .child(heading("Trim"))
                                     .when(trimmed && !e.busy, |el| {
                                         el.child(
                                             self.ui
-                                                .button("reset", "Réinitialiser")
+                                                .button("reset", "Reset")
                                                 .on_click(cx.listener(|v, _, _, cx| {
                                                     if let Some(e) = &mut v.editor
                                                         && !e.busy
@@ -533,18 +536,18 @@ impl Library {
                                         )
                                     }),
                             )
-                            .child(field("Début", precise(line.start)))
-                            .child(field("Fin", precise(line.end)))
-                            .child(field("Durée", precise(line.end - line.start))),
+                            .child(field("Start", precise(line.start)))
+                            .child(field("End", precise(line.end)))
+                            .child(field("Duration", precise(line.end - line.start))),
                     )
                     .child(
                         column()
                             .gap(px(8.))
-                            .child(heading("Raccourcis"))
-                            .child(hint("Lire ou mettre en pause", "Espace"))
-                            .child(hint("Déplacer la tête", "←+→"))
-                            .child(hint("Déplacer le début", "Maj+←+→"))
-                            .child(hint("Déplacer la fin", "Ctrl+←+→")),
+                            .child(heading("Shortcuts"))
+                            .child(hint("Play or pause", "Space"))
+                            .child(hint("Move the playhead", "←+→"))
+                            .child(hint("Move the start", "Shift+←+→"))
+                            .child(hint("Move the end", "Ctrl+←+→")),
                     ),
             )
             .child(
@@ -565,16 +568,16 @@ impl Library {
                             .when_some(out, |el, out| {
                                 el.child(
                                     self.ui
-                                        .button("reveal", "Afficher dans l’Explorateur")
+                                        .button("reveal", "Show in Explorer")
                                         .on_click(move |_, _, cx| reveal(&out, cx)),
                                 )
                             })
                     })
                     .child(
                         self.ui
-                            .button("copy-clip", "Copier le clip entier")
+                            .button("copy-clip", "Copy the full clip")
                             .on_click(move |_, _, cx| match sys::copy_file(&path) {
-                                Ok(()) => notify(cx, "Clip copié"),
+                                Ok(()) => notify(cx, "Clip copied"),
                                 Err(e) => notify(cx, e.to_string()),
                             }),
                     )
@@ -583,9 +586,9 @@ impl Library {
                             .primary(
                                 "export",
                                 if e.busy {
-                                    "Export en cours…"
+                                    "Exporting…"
                                 } else {
-                                    "Exporter la découpe"
+                                    "Export trim"
                                 },
                             )
                             .when(e.busy, |s| s.opacity(0.65).cursor_default())
@@ -673,7 +676,7 @@ impl Library {
                     .justify_end()
                     .text_color(rgb(self.ui.accent))
                     .when(wide, |el| {
-                        el.child(format!("Sélection {}", precise(line.end - line.start)))
+                        el.child(format!("Selection {}", precise(line.end - line.start)))
                     }),
             )
     }
@@ -701,7 +704,7 @@ impl Library {
                             self.ui
                                 .button("back", "")
                                 .child(symbol("\u{e72b}").text_size(px(12.)))
-                                .child("Mes clips")
+                                .child("My clips")
                                 .on_click(cx.listener(|v, _, _, cx| v.close_editor(cx))),
                         ),
                     )
@@ -729,9 +732,9 @@ impl Library {
                                             )
                                         } else {
                                             el.child(if e.failed {
-                                                "Aperçu indisponible"
+                                                "Preview unavailable"
                                             } else {
-                                                "Chargement…"
+                                                "Loading…"
                                             })
                                         }
                                     }),
