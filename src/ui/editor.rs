@@ -1,6 +1,10 @@
 use super::*;
+/// Width of the action panel, in logical pixels.
+fn panel_width(page: f32) -> f32 {
+    if page < 800. { 260. } else { 320. }
+}
 impl Library {
-    pub(super) fn edit(&mut self, index: usize, cx: &mut Context<Self>) {
+    pub(super) fn edit(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(c) = self.clips.get(index) else {
             return;
         };
@@ -38,20 +42,81 @@ impl Library {
                 }
             });
         });
+        let (scrub, mut frames) = crate::scrub::spawn(c.path.clone(), c.duration);
+        let want = Some(line.preview_at());
+        scrub.request(line.preview_at());
+        let preview_task = cx.spawn_in(window, async move |this, cx| {
+            use futures::StreamExt;
+            while let Some((pos, bytes)) = frames.next().await {
+                let Some(pic) = picture(bytes, crate::player::W, crate::player::H) else {
+                    continue;
+                };
+                let alive = this.update_in(cx, |v, window, cx| {
+                    if let Some(e) = &mut v.editor
+                        && e.playback.is_none()
+                        && e.want == Some(pos)
+                    {
+                        e.failed = false;
+                        // Free the previous frame's GPU texture, or the atlas grows every frame.
+                        if let Some(old) = e.preview.replace(pic) {
+                            cx.drop_image(old, Some(window));
+                        }
+                        cx.notify()
+                    }
+                });
+                if alive.is_err() {
+                    return;
+                }
+            }
+            // The decoder gave up: no frame will come.
+            let _ = this.update(cx, |v, cx| {
+                if let Some(e) = &mut v.editor
+                    && e.preview.is_none()
+                {
+                    e.failed = true;
+                    cx.notify()
+                }
+            });
+        });
         self.editor = Some(Editor {
             path: c.path.clone(),
             line,
             bounds: Rc::default(),
             strip: vec![],
             preview: c.poster.clone(),
-            preview_task: None,
+            scrub,
+            want,
+            _preview_task: preview_task,
             _strip_task: Some(strip_task),
             busy: false,
             failed: false,
             playback: None,
             status: None,
         });
-        self.preview(cx);
+    }
+    pub(super) fn close_editor(&mut self, cx: &mut Context<Self>) {
+        if !self.editor.as_ref().is_some_and(|e| e.busy) {
+            self.editor = None;
+        }
+        cx.notify()
+    }
+    /// Index of the clip before or after the open one.
+    fn neighbor(&self, next: bool) -> Option<usize> {
+        let e = self.editor.as_ref().filter(|e| !e.busy)?;
+        let i = self.clips.iter().position(|c| c.path == e.path)?;
+        let i = if next { i + 1 } else { i.checked_sub(1)? };
+        (i < self.clips.len()).then_some(i)
+    }
+    fn seek(&mut self, time: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(e) = &mut self.editor else { return };
+        if e.busy || e.line.dragging() {
+            return;
+        }
+        e.playback = None;
+        e.line.begin(Target::Head, time);
+        e.line.finish(time);
+        self.show(window, cx);
+        cx.notify()
     }
     /// Plays the selection from the playhead, or pauses at the current frame.
     pub(super) fn toggle_play(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -66,7 +131,6 @@ impl Library {
             line.head = line.start;
         }
         let (player, mut frames) = crate::player::play(e.path.clone(), line.head, line.end, output);
-        e.preview_task = None;
         let task = cx.spawn_in(window, async move |this, cx| {
             use futures::StreamExt;
             while let Some((time, bytes)) = frames.next().await {
@@ -99,27 +163,6 @@ impl Library {
             _task: task,
         });
         cx.notify()
-    }
-    fn preview(&mut self, cx: &mut Context<Self>) {
-        let Some(e) = &mut self.editor else { return };
-        let path = e.path.clone();
-        let pos = e.line.preview_at();
-        let task = cx.background_spawn(async move {
-            let _com = media::com_init().ok()?;
-            picture(media::thumbnail(&path, pos, 1280, 720).ok()?, 1280, 720)
-        });
-        // Replacing the task cancels the previous response, including after Back.
-        e.preview_task = Some(cx.spawn(async move |this, cx| {
-            let pic = task.await;
-            let _ = this.update(cx, |v, cx| {
-                if let Some(e) = &mut v.editor {
-                    e.failed = pic.is_none();
-                    e.preview = pic;
-                    cx.notify()
-                }
-            });
-        }));
-        cx.notify();
     }
     fn export_trim(&mut self, cx: &mut Context<Self>) {
         let Some(e) = &mut self.editor else { return };
@@ -182,7 +225,31 @@ impl Library {
         })
         .detach()
     }
-    pub(super) fn nudge(&mut self, right: bool, start: bool, end: bool, cx: &mut Context<Self>) {
+    /// Shows the proxy frame at once, then the exact one when it is decoded.
+    fn show(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(e) = &mut self.editor else { return };
+        let pos = e.line.preview_at();
+        e.want = Some(pos);
+        e.scrub.request(pos);
+        if let Some(pic) = e
+            .scrub
+            .draft(pos)
+            .and_then(|b| picture(b, crate::scrub::DW, crate::scrub::DH))
+        {
+            e.failed = false;
+            if let Some(old) = e.preview.replace(pic) {
+                cx.drop_image(old, Some(window));
+            }
+        }
+    }
+    pub(super) fn nudge(
+        &mut self,
+        right: bool,
+        start: bool,
+        end: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(e) = &mut self.editor else { return };
         if e.busy || e.line.dragging() {
             return;
@@ -198,10 +265,17 @@ impl Library {
         };
         t.begin(target, time);
         t.finish(time.saturating_add(if right { HNS / 10 } else { -HNS / 10 }));
-        self.preview(cx);
+        self.show(window, cx);
         cx.notify();
     }
-    fn pointer(&mut self, x: Pixels, target: Option<Target>, up: bool, cx: &mut Context<Self>) {
+    fn pointer(
+        &mut self,
+        x: Pixels,
+        target: Option<Target>,
+        up: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(e) = &mut self.editor else { return };
         if e.busy || target.is_none() && !e.line.dragging() {
             return;
@@ -220,16 +294,15 @@ impl Library {
         if let Some(target) = target {
             e.line.begin(target, t)
         } else if up {
-            e.line.finish(t);
-            self.preview(cx);
-            return;
+            e.line.finish(t)
         } else {
             e.line.move_to(t)
         }
+        self.show(window, cx);
         cx.notify()
     }
-    fn release(&mut self, ev: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
-        self.pointer(ev.position.x, None, true, cx)
+    fn release(&mut self, ev: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.pointer(ev.position.x, None, true, window, cx)
     }
     fn ruler(&self, e: &Editor, width: f32, cx: &Context<Self>) -> Div {
         let t = &e.line;
@@ -258,7 +331,7 @@ impl Library {
                         .absolute()
                         .left(relative(x))
                         .ml(px(if x < 0.02 {
-                            0.
+                            8.
                         } else if x > 0.975 {
                             -34.
                         } else {
@@ -281,8 +354,8 @@ impl Library {
                 .w(px(14.))
                 .h(px(68.))
                 .justify_center()
-                .bg(rgb(0xffcf43))
-                .hover(|s| s.bg(rgb(0xffdf79)))
+                .bg(rgb(self.ui.accent))
+                .hover(|s| s.bg(rgb(0xdcf86f)))
                 .shadow_sm()
                 .map(|el| {
                     if start {
@@ -294,12 +367,12 @@ impl Library {
                 .cursor(CursorStyle::ResizeLeftRight)
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
+                    cx.listener(move |v, ev: &MouseDownEvent, w, cx| {
                         cx.stop_propagation();
-                        v.pointer(ev.position.x, Some(target), false, cx)
+                        v.pointer(ev.position.x, Some(target), false, w, cx)
                     }),
                 )
-                .child(div().w(px(2.)).h(px(15.)).rounded_full().bg(rgb(0x392702)))
+                .child(div().w(px(2.)).h(px(15.)).rounded_full().bg(rgb(0x1c2400)))
         };
         let strip = div()
             .relative()
@@ -347,7 +420,7 @@ impl Library {
                     .w(relative(b - a))
                     .h_full()
                     .border_y_2()
-                    .border_color(rgb(0xffcf43)),
+                    .border_color(rgb(self.ui.accent)),
             );
         column()
             .relative()
@@ -355,8 +428,8 @@ impl Library {
             .cursor(CursorStyle::Crosshair)
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|v, ev: &MouseDownEvent, _, cx| {
-                    v.pointer(ev.position.x, Some(Target::Head), false, cx)
+                cx.listener(|v, ev: &MouseDownEvent, w, cx| {
+                    v.pointer(ev.position.x, Some(Target::Head), false, w, cx)
                 }),
             )
             .child(ticks)
@@ -371,7 +444,7 @@ impl Library {
                     .bottom_0()
                     .h(px(114.))
                     .w(px(2.))
-                    .bg(rgb(0xff5353))
+                    .bg(rgb(0xffffff))
                     .shadow_sm()
                     .child(
                         div()
@@ -380,115 +453,130 @@ impl Library {
                             .left(px(-4.))
                             .size(px(10.))
                             .rounded_full()
-                            .bg(rgb(0xff5353))
+                            .bg(rgb(0xffffff))
                             .shadow_sm(),
                     ),
             )
     }
-    pub(super) fn editor_view(&self, e: &Editor, width: f32, cx: &Context<Self>) -> AnyElement {
+    fn panel(&self, e: &Editor, width: f32, cx: &Context<Self>) -> Div {
         let line = &e.line;
+        let trimmed = line.start > 0 || line.end < line.duration;
+        let name = title(&e.path);
+        let path = e.path.clone();
+        let heading = |text: &'static str| {
+            div()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_size(px(15.))
+                .child(text)
+        };
+        let field = |label: &'static str, value: String| {
+            row()
+                .justify_between()
+                .child(div().text_color(rgb(self.ui.gray)).child(label))
+                .child(div().font_weight(FontWeight::SEMIBOLD).child(value))
+        };
+        let hint = |label: &'static str, keys: &str| {
+            row()
+                .justify_between()
+                .text_color(rgb(self.ui.gray))
+                .child(label)
+                .child(self.ui.keys(keys))
+        };
         column()
-            .bg(rgb(self.ui.bg))
-            .flex_1()
-            .min_h_0()
-            .on_mouse_move(cx.listener(|v, ev: &MouseMoveEvent, _, cx| {
-                v.pointer(ev.position.x, None, !ev.dragging(), cx)
-            }))
-            .on_mouse_up(MouseButton::Left, cx.listener(Self::release))
-            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::release))
+            .flex_none()
+            .w(px(width))
+            .h_full()
+            .bg(rgb(self.ui.rail))
             .child(
-                row()
-                    .flex_none()
-                    .h(px(60.))
-                    .px(px(24.))
-                    .gap(px(18.))
-                    .child(self.ui.button("back", "←  Retour").on_click(cx.listener(
-                        |v, _, _, cx| {
-                            if !v.editor.as_ref().is_some_and(|e| e.busy) {
-                                v.editor = None;
-                                cx.notify()
-                            }
-                        },
-                    )))
+                column()
+                    .id("details")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p(px(20.))
+                    .gap(px(28.))
                     .child(
-                        div()
-                            .truncate()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_size(px(16.))
-                            .child(title(&e.path)),
+                        column()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_size(px(18.))
+                                    .child(name.clone()),
+                            )
+                            .when_some(date(&name), |el, d| {
+                                el.child(div().text_color(rgb(self.ui.gray)).child(d))
+                            }),
+                    )
+                    .child(
+                        column()
+                            .gap(px(10.))
+                            .child(
+                                row()
+                                    .h(px(28.))
+                                    .justify_between()
+                                    .child(heading("Découpe"))
+                                    .when(trimmed && !e.busy, |el| {
+                                        el.child(
+                                            self.ui
+                                                .button("reset", "Réinitialiser")
+                                                .on_click(cx.listener(|v, _, _, cx| {
+                                                    if let Some(e) = &mut v.editor
+                                                        && !e.busy
+                                                    {
+                                                        e.playback = None;
+                                                        e.line.start = 0;
+                                                        e.line.end = e.line.duration;
+                                                        cx.notify()
+                                                    }
+                                                })),
+                                        )
+                                    }),
+                            )
+                            .child(field("Début", precise(line.start)))
+                            .child(field("Fin", precise(line.end)))
+                            .child(field("Durée", precise(line.end - line.start))),
+                    )
+                    .child(
+                        column()
+                            .gap(px(8.))
+                            .child(heading("Raccourcis"))
+                            .child(hint("Lire ou mettre en pause", "Espace"))
+                            .child(hint("Déplacer la tête", "←+→"))
+                            .child(hint("Déplacer le début", "Maj+←+→"))
+                            .child(hint("Déplacer la fin", "Ctrl+←+→")),
                     ),
             )
             .child(
-                row()
-                    .min_h_0()
-                    .flex_1()
-                    .mx(px(24.))
-                    .rounded(px(16.))
-                    .overflow_hidden()
-                    .bg(rgb(0x070708))
-                    .shadow_sm()
-                    .justify_center()
-                    .map(|el| {
-                        if let Some(p) = &e.preview {
-                            el.child(
-                                img(p.clone())
-                                    .size_full()
-                                    .rounded(px(16.))
-                                    .object_fit(ObjectFit::Contain),
-                            )
-                        } else {
-                            el.text_color(rgb(0xc4cbd6)).child(if e.failed {
-                                "Aperçu indisponible"
-                            } else {
-                                "Chargement…"
-                            })
-                        }
-                    }),
-            )
-            .child(
-                row()
-                    .px(px(24.))
+                column()
                     .flex_none()
-                    .h(px(62.))
-                    .gap(px(6.))
-                    .justify_between()
+                    .p(px(20.))
+                    .gap(px(10.))
+                    .border_t_1()
+                    .border_color(rgb(self.ui.control))
+                    .when_some(e.status.as_ref(), |el, status| {
+                        let (color, text, out) = match status {
+                            Status::Exported(out, text) => {
+                                (self.ui.green, text.clone(), Some(out.clone()))
+                            }
+                            Status::Failed(text) => (self.ui.red, text.clone(), None),
+                        };
+                        el.child(div().text_color(rgb(color)).child(text))
+                            .when_some(out, |el, out| {
+                                el.child(
+                                    self.ui
+                                        .button("reveal", "Afficher dans l’Explorateur")
+                                        .on_click(move |_, _, cx| reveal(&out, cx)),
+                                )
+                            })
+                    })
                     .child(
-                        row()
-                            .gap(px(9.))
-                            .child(
-                                self.ui
-                                    .button(
-                                        "play",
-                                        if e.playback.is_some() {
-                                            "❚❚  Pause"
-                                        } else {
-                                            "▶  Lire"
-                                        },
-                                    )
-                                    .w(px(96.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .on_click(cx.listener(|v, _, w, cx| v.toggle_play(w, cx))),
-                            )
-                            .child(
-                                div()
-                                    .text_color(rgb(self.ui.accent))
-                                    .child(precise(line.head)),
-                            )
-                            .child(
-                                div()
-                                    .text_color(rgb(self.ui.gray))
-                                    .child(format!("/  {}", clock(line.duration))),
-                            ),
-                    )
-                    .child(
-                        row()
-                            .text_size(px(13.))
-                            .text_color(rgb(self.ui.gray))
-                            .child(format!(
-                                "{}   →   {}",
-                                precise(line.start),
-                                precise(line.end)
-                            )),
+                        self.ui
+                            .button("copy-clip", "Copier le clip entier")
+                            .on_click(move |_, _, cx| match sys::copy_file(&path) {
+                                Ok(()) => notify(cx, "Clip copié"),
+                                Err(e) => notify(cx, e.to_string()),
+                            }),
                     )
                     .child(
                         self.ui
@@ -500,57 +588,168 @@ impl Library {
                                     "Exporter la découpe"
                                 },
                             )
-                            .font_weight(FontWeight::SEMIBOLD)
                             .when(e.busy, |s| s.opacity(0.65).cursor_default())
                             .on_click(cx.listener(|v, _, _, cx| v.export_trim(cx))),
                     ),
             )
-            .when_some(e.status.as_ref(), |el, status| {
-                let (color, text, out) = match status {
-                    Status::Exported(out, text) => (self.ui.green, text.clone(), Some(out.clone())),
-                    Status::Failed(text) => (self.ui.red, text.clone(), None),
-                };
+    }
+    /// Arrow beside the preview. Keeps its place when there is no clip that way.
+    fn arrow(&self, next: bool, cx: &Context<Self>) -> Div {
+        div()
+            .flex_none()
+            .size(px(40.))
+            .when_some(self.neighbor(next), |el, _| {
                 el.child(
-                    row()
-                        .flex_none()
-                        .px(px(24.))
-                        .pb(px(10.))
-                        .gap(px(12.))
-                        .child(div().flex_1().truncate().text_color(rgb(color)).child(text))
-                        .when_some(out, |el, out| {
-                            el.child(
-                                self.ui
-                                    .button("reveal", "Afficher dans l’Explorateur")
-                                    .on_click(move |_, _, cx| reveal(&out, cx)),
-                            )
-                        }),
+                    self.ui
+                        .round(
+                            if next { "next-clip" } else { "previous-clip" },
+                            if next { "\u{e76c}" } else { "\u{e76b}" },
+                            40.,
+                            false,
+                        )
+                        .on_click(cx.listener(move |v, _, w, cx| {
+                            if let Some(i) = v.neighbor(next) {
+                                v.edit(i, w, cx);
+                                cx.notify()
+                            }
+                        })),
                 )
             })
+    }
+    fn transport(&self, e: &Editor, width: f32, cx: &Context<Self>) -> Div {
+        let line = &e.line;
+        // The side labels repeat the panel and the ruler, so they go first.
+        let wide = width >= 480.;
+        let jump = |id: &'static str, glyph, time: i64| {
+            self.ui
+                .round(id, glyph, 36., false)
+                .on_click(cx.listener(move |v, _, w, cx| v.seek(time, w, cx)))
+        };
+        row()
+            .flex_none()
+            .h(px(72.))
+            .px(px(24.))
             .child(
-                div()
+                row()
+                    .flex_1()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(precise(line.head)),
+                    )
+                    .when(wide, |el| {
+                        el.child(
+                            div()
+                                .text_color(rgb(self.ui.gray))
+                                .child(format!("/ {}", precise(line.duration))),
+                        )
+                    }),
+            )
+            .child(
+                row()
                     .flex_none()
-                    .px(px(36.))
-                    .pt(px(10.))
-                    .pb(px(16.))
-                    .bg(rgb(self.ui.panel))
-                    .child(self.ruler(e, width - 72., cx))
+                    .gap(px(12.))
+                    .child(jump("to-start", "\u{e892}", line.start))
+                    .child(
+                        self.ui
+                            .round(
+                                "play",
+                                if e.playback.is_some() {
+                                    "\u{e769}"
+                                } else {
+                                    "\u{e768}"
+                                },
+                                48.,
+                                true,
+                            )
+                            .on_click(cx.listener(|v, _, w, cx| v.toggle_play(w, cx))),
+                    )
+                    .child(jump("to-end", "\u{e893}", line.end)),
+            )
+            .child(
+                row()
+                    .flex_1()
+                    .justify_end()
+                    .text_color(rgb(self.ui.accent))
+                    .when(wide, |el| {
+                        el.child(format!("Sélection {}", precise(line.end - line.start)))
+                    }),
+            )
+    }
+    pub(super) fn editor_view(&self, e: &Editor, width: f32, cx: &Context<Self>) -> AnyElement {
+        let panel = panel_width(width);
+        let main = width - panel;
+        row()
+            .items_start()
+            .gap_0()
+            .bg(rgb(self.ui.bg))
+            .flex_1()
+            .min_h_0()
+            .on_mouse_move(cx.listener(|v, ev: &MouseMoveEvent, w, cx| {
+                v.pointer(ev.position.x, None, !ev.dragging(), w, cx)
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::release))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::release))
+            .child(
+                column()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .child(
+                        row().flex_none().px(px(16.)).pt(px(12.)).child(
+                            self.ui
+                                .button("back", "")
+                                .child(symbol("\u{e72b}").text_size(px(12.)))
+                                .child("Mes clips")
+                                .on_click(cx.listener(|v, _, _, cx| v.close_editor(cx))),
+                        ),
+                    )
                     .child(
                         row()
-                            .mt(px(10.))
-                            .justify_between()
-                            .text_size(px(12.))
-                            .text_color(rgb(self.ui.gray))
+                            .flex_1()
+                            .min_h_0()
+                            .px(px(16.))
+                            .pt(px(12.))
+                            .gap(px(16.))
+                            .child(self.arrow(false, cx))
                             .child(
-                                "← →   Lecture ±0,1 s     ·     Maj   Début     ·     Ctrl   Fin",
+                                row()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h_full()
+                                    .justify_center()
+                                    .text_color(rgb(self.ui.gray))
+                                    .map(|el| {
+                                        if let Some(p) = &e.preview {
+                                            el.child(
+                                                img(p.clone())
+                                                    .size_full()
+                                                    .object_fit(ObjectFit::Contain),
+                                            )
+                                        } else {
+                                            el.child(if e.failed {
+                                                "Aperçu indisponible"
+                                            } else {
+                                                "Chargement…"
+                                            })
+                                        }
+                                    }),
                             )
-                            .child(
-                                div().font_weight(FontWeight::SEMIBOLD).child(format!(
-                                    "Sélection  {}",
-                                    precise(line.end - line.start)
-                                )),
-                            ),
+                            .child(self.arrow(true, cx)),
+                    )
+                    .child(self.transport(e, main, cx))
+                    .child(
+                        div()
+                            .flex_none()
+                            .px(px(36.))
+                            .pt(px(10.))
+                            .pb(px(20.))
+                            .bg(rgb(self.ui.rail))
+                            .child(self.ruler(e, main - 72., cx)),
                     ),
             )
+            .child(self.panel(e, panel, cx))
             .into_any_element()
     }
 }

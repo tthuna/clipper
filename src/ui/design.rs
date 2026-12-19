@@ -151,7 +151,7 @@ impl Motion {
         if self.switch.advance(startup, dt, 0.30) || moving {
             w.request_animation_frame();
         }
-        let mut theme = Theme::new(w, self.prefs);
+        let mut theme = Theme::new(self.prefs);
         theme.offset = 16. * (detail as u8 as f32 - self.page.value);
         theme.knob = self.switch.value;
         theme
@@ -161,6 +161,7 @@ impl Motion {
 #[derive(Clone, Copy)]
 pub(super) struct Theme {
     pub bg: u32,
+    pub rail: u32,
     pub panel: u32,
     pub control: u32,
     pub hover: u32,
@@ -178,28 +179,21 @@ pub(super) struct Theme {
 }
 
 impl Theme {
-    pub fn new(w: &Window, prefs: Preferences) -> Self {
-        let dark = matches!(
-            w.appearance(),
-            WindowAppearance::Dark | WindowAppearance::VibrantDark
-        );
-        let pick = |light, night| if dark { night } else { light };
-        let ink = pick(0x141821, 0xf5f6fa);
+    // Dark only: the library is a screening room for footage, so the UI stays out of the picture.
+    pub fn new(prefs: Preferences) -> Self {
+        let ink = 0xffffff;
         Self {
-            bg: pick(0xf2f4f8, 0x111318),
-            panel: pick(0xffffff, 0x202329),
-            control: pick(0xe9edf4, 0x30343d),
-            hover: pick(0xdbe3ef, 0x414855),
+            bg: 0x050505,
+            rail: 0x0e0e0e,
+            panel: 0x1b1b1b,
+            control: 0x2a2a2a,
+            hover: 0x383838,
             ink,
-            gray: if prefs.contrast {
-                ink
-            } else {
-                pick(0x535e71, 0xb4becf)
-            },
-            green: pick(0x007143, 0x68e3aa),
-            red: pick(0xb52236, 0xff939a),
-            accent: pick(0x005fc7, 0x7db9ff),
-            tint: pick(0xe2efff, 0x203b5d),
+            gray: if prefs.contrast { ink } else { 0xa6a6a6 },
+            green: 0x7be26b,
+            red: 0xff8080,
+            accent: 0xc8f23a,
+            tint: 0x232b0c,
             offset: 0.,
             knob: 0.,
             contrast: prefs.contrast,
@@ -208,20 +202,14 @@ impl Theme {
         }
     }
     pub fn material(self) -> Rgba {
-        rgba((self.panel << 8) | if self.glass { 0xe6 } else { 0xff })
+        rgba((self.rail << 8) | if self.glass { 0xe6 } else { 0xff })
     }
     pub fn surface(self) -> Div {
         column()
-            .rounded(px(18.))
+            .rounded(px(16.))
             .bg(rgb(self.panel))
-            .when(self.contrast, |s| s.border_1().border_color(rgb(self.ink)))
-            .shadow(vec![BoxShadow {
-                color: rgba(0x08152d14).into(),
-                offset: point(px(0.), px(4.)),
-                blur_radius: px(14.),
-                spread_radius: px(0.),
-                inset: false,
-            }])
+            .border_1()
+            .border_color(rgb(if self.contrast { self.ink } else { self.control }))
     }
     pub fn interactive(self, el: Stateful<Div>) -> Stateful<Div> {
         self.feedback(el, false)
@@ -239,7 +227,7 @@ impl Theme {
                         .my(px(1.))
                         .border_x_1()
                         .border_color(rgb(self.panel))
-                        .px(px(12.))
+                        .px(px(15.))
                 } else {
                     s
                 }
@@ -261,8 +249,8 @@ impl Theme {
                 .justify_center()
                 .flex_none()
                 .h(px(34.))
-                .px(px(13.))
-                .rounded(px(10.))
+                .px(px(16.))
+                .rounded_full()
                 .bg(rgb(self.control))
                 .text_size(px(13.))
                 .font_weight(FontWeight::MEDIUM)
@@ -277,14 +265,38 @@ impl Theme {
         label: impl Into<SharedString>,
     ) -> Stateful<Div> {
         Self {
-            hover: 0x0056b5,
-            accent: 0xffffff,
+            hover: 0xdcdcdc,
             ..self
         }
         .button(id, label)
-        .bg(rgb(0x0065cf))
-        .text_color(rgb(0xffffff))
+        .bg(rgb(0xffffff))
+        .text_color(rgb(0x050505))
         .font_weight(FontWeight::SEMIBOLD)
+    }
+    /// Round icon button. `primary` is the single dominant action of a bar.
+    pub fn round(
+        self,
+        id: impl Into<ElementId>,
+        glyph: &'static str,
+        size: f32,
+        primary: bool,
+    ) -> Stateful<Div> {
+        let theme = Self {
+            hover: if primary { 0xdcdcdc } else { self.hover },
+            ..self
+        };
+        theme.feedback(
+            row()
+                .id(id)
+                .justify_center()
+                .flex_none()
+                .size(px(size))
+                .rounded_full()
+                .bg(rgb(if primary { 0xffffff } else { self.control }))
+                .when(primary, |s| s.text_color(rgb(0x050505)))
+                .child(symbol(glyph).text_size(px(size * 0.42))),
+            false,
+        )
     }
     pub fn keys(self, text: &str) -> Div {
         row().gap(px(4.)).children(text.split('+').map(|k| {

@@ -107,16 +107,9 @@ pub fn tray(
     let _com = crate::media::com_init()?;
     let open = MenuItem::new("Open", true, None);
     let quit = MenuItem::new("Quit", true, None);
-    let mut pixels = Vec::new();
-    for y in 0..32 {
-        for x in 0..32 {
-            let r = (2 * x - 31) * (2 * x - 31) + (2 * y - 31) * (2 * y - 31);
-            pixels.extend([247, 58, 71, if r <= 625 { 255 } else { 0 }]);
-        }
-    }
     let _icon = TrayIconBuilder::new()
         .with_tooltip("Clipper")
-        .with_icon(Icon::from_rgba(pixels, 32, 32)?)
+        .with_icon(Icon::from_resource(1, None)?)
         .with_menu_on_left_click(false)
         .with_menu(Box::new(Menu::with_items(&[&open, &quit])?))
         .build()?;

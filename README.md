@@ -1,6 +1,6 @@
  <div align="center">
 
-# Clipper
+<h1><img src="logo/banner-blanc.png" alt="Clipper"></h1>
 
 **Lightweight Windows 11 replay recorder with real-time audio mixing and instant clip editing.**
 

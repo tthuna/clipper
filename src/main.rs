@@ -5,6 +5,7 @@ mod media;
 mod pcm;
 mod player;
 mod recorder;
+mod scrub;
 mod sys;
 mod ui;
 use anyhow::Result;
