@@ -127,6 +127,7 @@ pub fn thumbnails(path: &Path, positions: &[i64], w: u32, h: u32) -> Result<Vec<
         seek(&r, pos)?;
         let mut last = None;
         while let Some((_, time, s)) = next(&r, VIDEO)? {
+            crate::player::yield_to_playback();
             last = Some(s);
             if time >= pos {
                 break;

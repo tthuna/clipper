@@ -5,6 +5,7 @@ mod media;
 mod pcm;
 mod player;
 mod recorder;
+mod scrub;
 mod sys;
 mod ui;
 use anyhow::Result;
@@ -32,6 +33,8 @@ struct Config {
     output_device: String,
     /// Endpoint id of the recorded microphone. Empty: Windows default. "off": none.
     input_device: String,
+    /// Name of a color in `ui::design::ACCENTS`.
+    accent: String,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -42,6 +45,7 @@ impl Default for Config {
             autostart: false,
             output_device: String::new(),
             input_device: String::new(),
+            accent: "Lime".into(),
         }
     }
 }
@@ -125,6 +129,7 @@ fn open_window(cx: &mut App) {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(gpui::TitlebarOptions {
                 title: Some("Clipper".into()),
+                appears_transparent: true,
                 ..Default::default()
             }),
             window_min_size: Some(size(px(660.), px(480.))),
@@ -166,11 +171,14 @@ fn save(cx: &mut App) {
             if let Some(w) = s.window {
                 let _ = w.update(cx, |v, _, cx| v.refresh(cx));
             }
+            if matches!(result, Ok(_)) {
+                sys::chime();
+            }
             notify(
                 cx,
                 match result {
-                    Ok(Ok(())) => "Clip enregistré et copié".to_string(),
-                    Ok(Err(e)) => format!("Clip enregistré • {e}"),
+                    Ok(Ok(())) => "Clip saved and copied".to_string(),
+                    Ok(Err(e)) => format!("Clip saved • {e}"),
                     Err(e) => e.to_string(),
                 },
             );
@@ -179,9 +187,14 @@ fn save(cx: &mut App) {
     .detach();
 }
 fn main() {
+    let background = std::env::args().any(|a| a == "--background");
+    // A second instance would capture and encode everything twice.
+    let Some(relaunch) = sys::claim(!background) else {
+        return;
+    };
     gpui_platform::application()
         .with_quit_mode(QuitMode::Explicit)
-        .run(|cx| {
+        .run(move |cx| {
             cx.set_app_identity("Clipper.Desktop", "Clipper");
             let _ = fs::create_dir_all(sys::folder());
             let cfg = Config::load();
@@ -206,20 +219,35 @@ fn main() {
                     let _ = tx.unbounded_send(Event::Open);
                 }
             });
+            let tx = events.clone();
+            thread::spawn(move || {
+                sys::on_relaunch(relaunch, || {
+                    let _ = tx.unbounded_send(Event::Open);
+                })
+            });
+            // The executable may have moved since the Run entry was written.
+            // Debug builds must not take over the entry of the installed one.
+            if cfg.autostart
+                && !cfg!(debug_assertions)
+                && let Err(e) = sys::set_autostart(true)
+            {
+                notify(cx, e.to_string())
+            }
             use windows::Win32::Media::MediaFoundation::*;
             match unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL) } {
                 Ok(()) => {
                     thread::spawn(move || {
-                        if let Err(e) = recorder::record(requests, cfg, || {
-                            let _ = events.unbounded_send(Event::Active);
-                        }) {
-                            let _ = events.unbounded_send(Event::Failed(e.to_string()));
-                        }
+                        recorder::run(requests, cfg, |status| {
+                            let _ = events.unbounded_send(match status {
+                                Ok(()) => Event::Active,
+                                Err(e) => Event::Failed(e.to_string()),
+                            });
+                        })
                     });
                 }
                 Err(e) => notify(cx, e.to_string()),
             }
-            if !std::env::args().any(|a| a == "--background") {
+            if !background {
                 open_window(cx)
             }
             cx.spawn(async move |cx| {
@@ -280,12 +308,12 @@ mod capture_test {
         fs::create_dir(&dir)?;
         let (tx, rx) = channel();
         let (start, ready) = channel();
-        let cfg = Config {
+        let mut cfg = Config {
             buffer_secs: 10,
             ..Config::default()
         };
         let worker = thread::spawn(move || {
-            recorder::record(rx, cfg, || {
+            recorder::record(&rx, &mut cfg, || {
                 let _ = start.send(());
             })
         });
@@ -439,7 +467,7 @@ mod capture_test {
         let path = PathBuf::from(std::env::var("CLIPPER_TEST_CLIP")?);
         let to = media::duration(&path)?.min(5 * HNS);
         let started = std::time::Instant::now();
-        let (_player, frames) = player::play(path, 0, to, String::new());
+        let (_player, frames) = player::play(path, 0, to, Some(String::new()));
         let count = futures::executor::block_on(frames.count());
         let secs = to as f64 / HNS as f64;
         let fps = count as f64 / secs;

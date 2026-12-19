@@ -2,7 +2,10 @@ use crate::Event;
 use anyhow::{Result, ensure};
 use global_hotkey::{hotkey::HotKey, *};
 use std::{
-    os::windows::ffi::OsStrExt,
+    os::windows::{
+        ffi::OsStrExt,
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    },
     path::{Path, PathBuf},
     sync::mpsc::Receiver,
 };
@@ -13,7 +16,11 @@ use tray_icon::{
 use windows::{
     Win32::{
         Foundation::*,
-        System::{Registry::*, SystemInformation::GetLocalTime, Threading::GetCurrentThreadId},
+        System::{
+            Registry::*,
+            SystemInformation::GetLocalTime,
+            Threading::{CreateEventW, GetCurrentThreadId, INFINITE, SetEvent, WaitForSingleObject},
+        },
         UI::{Shell::*, WindowsAndMessaging::*},
     },
     core::{PCWSTR, w},
@@ -26,7 +33,7 @@ pub fn timestamp_name() -> String {
     )
 }
 pub fn folder() -> PathBuf {
-    PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default()).join("Videos/Clipper")
+    PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default()).join("Videos").join("Clipper")
 }
 pub fn unique(name: &str) -> PathBuf {
     let dir = folder();
@@ -88,6 +95,27 @@ pub fn set_autostart(on: bool) -> Result<()> {
         Ok(())
     }
 }
+/// Claims the single instance of this Windows session. None: Clipper already
+/// runs; with `open`, its library window is brought up.
+pub fn claim(open: bool) -> Option<OwnedHandle> {
+    unsafe {
+        // Access denied means that an elevated instance owns the event.
+        let event = CreateEventW(None, false, false, w!("Local\\Clipper.Desktop")).ok()?;
+        let taken = GetLastError() == ERROR_ALREADY_EXISTS;
+        if taken && open {
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+            let _ = SetEvent(event);
+        }
+        let event = OwnedHandle::from_raw_handle(event.0);
+        (!taken).then_some(event)
+    }
+}
+/// Calls `open` each time another launch finds this instance.
+pub fn on_relaunch(event: OwnedHandle, open: impl Fn()) {
+    while unsafe { WaitForSingleObject(HANDLE(event.as_raw_handle()), INFINITE) } == WAIT_OBJECT_0 {
+        open()
+    }
+}
 pub fn wake(id: u32, quit: bool) -> Result<()> {
     unsafe {
         PostThreadMessageW(
@@ -107,16 +135,9 @@ pub fn tray(
     let _com = crate::media::com_init()?;
     let open = MenuItem::new("Open", true, None);
     let quit = MenuItem::new("Quit", true, None);
-    let mut pixels = Vec::new();
-    for y in 0..32 {
-        for x in 0..32 {
-            let r = (2 * x - 31) * (2 * x - 31) + (2 * y - 31) * (2 * y - 31);
-            pixels.extend([247, 58, 71, if r <= 625 { 255 } else { 0 }]);
-        }
-    }
     let _icon = TrayIconBuilder::new()
         .with_tooltip("Clipper")
-        .with_icon(Icon::from_rgba(pixels, 32, 32)?)
+        .with_icon(Icon::from_resource(1, None)?)
         .with_menu_on_left_click(false)
         .with_menu(Box::new(Menu::with_items(&[&open, &quit])?))
         .build()?;
@@ -180,4 +201,45 @@ pub fn tray(
         }
     }
     Ok(())
+}
+/// Short two-note chime, synthesized once and played asynchronously.
+pub fn chime() {
+    use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
+    static WAV: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    let wav = WAV.get_or_init(|| {
+        const RATE: u32 = 44_100;
+        let notes = [(1318.5f32, 0.0f32), (1760.0, 0.09)];
+        let n = (RATE as f32 * 0.4) as usize;
+        let pcm: Vec<i16> = (0..n)
+            .map(|i| {
+                let t = i as f32 / RATE as f32;
+                let s: f32 = notes
+                    .iter()
+                    .filter(|(_, start)| t >= *start)
+                    .map(|(f, start)| {
+                        let u = t - start;
+                        (u * f * std::f32::consts::TAU).sin() * (-u * 11.).exp() * (u * 600.).min(1.)
+                    })
+                    .sum();
+                (s * 0.3 * i16::MAX as f32) as i16
+            })
+            .collect();
+        let data = (pcm.len() * 2) as u32;
+        let mut w = Vec::with_capacity(44 + data as usize);
+        w.extend_from_slice(b"RIFF");
+        w.extend_from_slice(&(36 + data).to_le_bytes());
+        w.extend_from_slice(b"WAVEfmt ");
+        w.extend_from_slice(&16u32.to_le_bytes());
+        w.extend_from_slice(&[1, 0, 1, 0]);
+        w.extend_from_slice(&RATE.to_le_bytes());
+        w.extend_from_slice(&(RATE * 2).to_le_bytes());
+        w.extend_from_slice(&[2, 0, 16, 0]);
+        w.extend_from_slice(b"data");
+        w.extend_from_slice(&data.to_le_bytes());
+        pcm.iter().for_each(|s| w.extend_from_slice(&s.to_le_bytes()));
+        w
+    });
+    unsafe {
+        let _ = PlaySoundW(PCWSTR(wav.as_ptr() as _), None, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
+    }
 }

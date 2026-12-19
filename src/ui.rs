@@ -17,6 +17,10 @@ use std::{
 use timeline::{Target, Timeline, clock, precise};
 mod design;
 use design::{Motion, Preferences, Theme};
+/// Width of the navigation rail, in logical pixels.
+const RAIL: f32 = 64.;
+/// Height of the title bar drawn by the app.
+const TITLEBAR: f32 = 40.;
 type Picture = Arc<RenderImage>;
 fn picture(bytes: Vec<u8>, w: u32, h: u32) -> Option<Picture> {
     let pixels = image::RgbaImage::from_raw(w, h, bytes)?;
@@ -109,7 +113,10 @@ struct Editor {
     bounds: Rc<Cell<Bounds<Pixels>>>,
     strip: Vec<Picture>,
     preview: Option<Picture>,
-    preview_task: Option<Task<()>>,
+    scrub: crate::scrub::Scrubber,
+    /// Position of the exact frame being decoded; other frames are stale.
+    want: Option<i64>,
+    _preview_task: Task<()>,
     _strip_task: Option<Task<()>>,
     busy: bool,
     failed: bool,
@@ -134,9 +141,19 @@ struct Playback {
     _player: crate::player::Player,
     _task: Task<()>,
 }
-/// Active endpoints as (id, name), loaded when the options page opens.
+/// Muted loop of the newest clip on the home page. Dropping the task stops it.
+#[derive(Default)]
+struct Hero {
+    path: PathBuf,
+    frame: Option<Picture>,
+    /// Where to resume after a pause.
+    at: i64,
+    task: Option<Task<()>>,
+}
+/// Settings tab. Active endpoints as (id, name), loaded when it opens.
 #[derive(Default)]
 struct AudioOptions {
+    section: options::Section,
     list: design::KeyboardList,
     outputs: Vec<(String, String)>,
     inputs: Vec<(String, String)>,
@@ -149,6 +166,8 @@ pub struct Library {
     clips: Vec<Clip>,
     grid_list: design::KeyboardList,
     loading: Option<Task<()>>,
+    _watch: Task<()>,
+    hero: Hero,
     editor: Option<Editor>,
     options: Option<AudioOptions>,
     ui: Theme,
@@ -161,14 +180,50 @@ impl Library {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
+        // The home video only plays while the window is in front.
+        cx.observe_window_activation(window, |_, _, cx| cx.notify())
+            .detach();
+        let cfg = &cx.global::<AppState>().cfg;
         let mut v = Self {
-            ui: Theme::new(window, Preferences::read()),
-            motion: Motion::new(cx.global::<AppState>().cfg.autostart, window),
+            ui: Theme::new(Preferences::read(), &cfg.accent),
+            motion: Motion::new(cfg.autostart, window),
             detail: false,
             focus,
             clips: vec![],
             grid_list: Default::default(),
             loading: None,
+            // shortcut: polls every 2 s, swap for ReadDirectoryChangesW if it ever costs.
+            _watch: cx.spawn(async move |this, cx| {
+                let mut last = None;
+                loop {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_secs(2))
+                        .await;
+                    let seen = cx
+                        .background_spawn(async {
+                            let files = std::fs::read_dir(sys::folder()).ok()?;
+                            let mut seen = (0usize, None);
+                            for e in files.flatten() {
+                                let p = e.path();
+                                if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("mp4"))
+                                    && !p.to_string_lossy().ends_with(".partial.mp4")
+                                {
+                                    let m = e.metadata().ok()?.modified().ok();
+                                    seen = (seen.0 + 1, seen.1.max(m));
+                                }
+                            }
+                            Some(seen)
+                        })
+                        .await;
+                    if seen != last {
+                        last = seen;
+                        if this.update(cx, |v, cx| v.refresh(cx)).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }),
+            hero: Hero::default(),
             editor: None,
             options: None,
             listening: false,
@@ -260,6 +315,64 @@ impl Library {
             }
         }));
     }
+    /// Starts or stops the home video to match what is on screen.
+    fn update_hero(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let clip = self.clips.first().filter(|c| c.duration > 0);
+        let visible = self.options.is_none()
+            && self.editor.is_none()
+            && self.ui.motion
+            && window.is_window_active();
+        let Some(c) = clip.filter(|_| visible) else {
+            self.hero.task = None;
+            return;
+        };
+        if self.hero.path != c.path {
+            let old = std::mem::replace(
+                &mut self.hero,
+                Hero {
+                    path: c.path.clone(),
+                    ..Default::default()
+                },
+            );
+            if let Some(frame) = old.frame {
+                cx.drop_image(frame, Some(window));
+            }
+        }
+        if self.hero.task.is_some() {
+            return;
+        }
+        let (path, duration, mut from) = (c.path.clone(), c.duration, self.hero.at);
+        self.hero.task = Some(cx.spawn_in(window, async move |this, cx| {
+            use futures::StreamExt;
+            loop {
+                let (_player, mut frames) =
+                    crate::player::play(path.clone(), from, duration, None);
+                let mut shown = false;
+                while let Some((time, bytes)) = frames.next().await {
+                    let Some(pic) = picture(bytes, crate::player::W, crate::player::H) else {
+                        continue;
+                    };
+                    shown = true;
+                    let alive = this.update_in(cx, |v, window, cx| {
+                        v.hero.at = time;
+                        // Free the previous frame's GPU texture, or the atlas grows every frame.
+                        if let Some(old) = v.hero.frame.replace(pic) {
+                            cx.drop_image(old, Some(window));
+                        }
+                        cx.notify()
+                    });
+                    if alive.is_err() {
+                        return;
+                    }
+                }
+                // Undecodable clip: keep the poster instead of retrying forever.
+                if !shown && from == 0 {
+                    return;
+                }
+                from = 0;
+            }
+        }));
+    }
     fn configure(&mut self, change: impl FnOnce(&mut Config), cx: &mut Context<Self>) {
         let s = cx.global_mut::<AppState>();
         let mut cfg = s.cfg.clone();
@@ -308,7 +421,7 @@ impl Library {
                     }
                 }
                 "left" | "right" if self.editor.is_some() && !k.modifiers.platform => {
-                    self.nudge(k.key == "right", k.modifiers.shift, k.modifiers.control, cx);
+                    self.nudge(k.key == "right", k.modifiers.shift, k.modifiers.control, window, cx);
                 }
                 _ => return,
             }
@@ -322,97 +435,166 @@ impl Library {
         cx.stop_propagation();
         if e.keystroke.key != "escape" {
             let Some(text) = hotkey(&e.keystroke) else {
-                notify(cx, "Utilisez un modificateur ou une touche F1 à F24");
+                notify(cx, "Use a modifier or a key from F1 to F24");
                 return;
             };
             let s = cx.global::<AppState>();
             if s.hotkeys.send(text).is_err() || sys::wake(s.thread, false).is_err() {
-                notify(cx, "Raccourci indisponible")
+                notify(cx, "Shortcut unavailable")
             }
         }
         self.listening = false;
         cx.notify();
     }
-    fn header(&self, cx: &Context<Self>) -> Div {
+    /// Window caption button; the native hit test handles the click.
+    fn caption(&self, glyph: &'static str, area: WindowControlArea) -> Div {
+        let close = area == WindowControlArea::Close;
+        row()
+            .window_control_area(area)
+            .justify_center()
+            .w(px(46.))
+            .h_full()
+            .text_color(rgb(self.ui.ink))
+            .hover(move |s| s.bg(rgb(if close { 0xc42b1c } else { self.ui.control })))
+            .child(symbol(glyph).text_size(px(10.)))
+    }
+    /// Title bar drawn by the app: logo, shortcut, capture state and window controls.
+    fn titlebar(&self, w: &Window, cx: &Context<Self>) -> Div {
         let s = cx.global::<AppState>();
         let c = &s.cfg;
         let color = if s.active { self.ui.green } else { self.ui.red };
         row()
             .w_full()
             .flex_none()
-            .h(px(62.))
+            .h(px(TITLEBAR))
             .bg(self.ui.material())
-            .px(px(24.))
-            .gap(px(12.))
+            .gap(px(10.))
             .child(
                 row()
-                    .size(px(34.))
-                    .justify_center()
-                    .rounded(px(10.))
-                    .bg(rgb(0x0065cf))
+                    .window_control_area(WindowControlArea::Drag)
+                    .flex_1()
+                    .h_full()
+                    .pl(px(14.))
+                    .gap(px(10.))
                     .child(
-                        symbol("\u{e714}")
-                            .text_color(rgb(0xffffff))
-                            .text_size(px(19.)),
+                        svg()
+                            .data(include_bytes!("../logo/clipper-symbol.svg"))
+                            .size(px(18.))
+                            .text_color(rgb(self.ui.accent)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child("Clipper"),
+                    )
+                    .child(div().flex_1())
+                    // No label: the dot alone says whether capture runs.
+                    .child(div().size(px(8.)).rounded_full().bg(rgb(color)))
+                    .child(self.ui.keys(&c.hotkey))
+                    .child(
+                        div()
+                            .pr(px(8.))
+                            .text_size(px(12.))
+                            .text_color(rgb(self.ui.gray))
+                            .child(format!("{} s clip", c.buffer_secs)),
                     ),
             )
-            .child(
-                div()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_size(px(21.))
-                    .child("Clipper"),
-            )
-            .child(
-                row()
-                    .gap(px(7.))
-                    .text_size(px(13.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(color))
-                    .child(div().size(px(8.)).rounded_full().bg(rgb(color)))
-                    .child(if s.active {
-                        "Capture active"
-                    } else {
-                        "Capture indisponible"
-                    }),
-            )
-            .child(div().flex_1())
-            .child(
-                row()
-                    .text_size(px(13.))
-                    .child(format!("Clip de {} s", c.buffer_secs))
-                    .child(self.ui.keys(&c.hotkey)),
-            )
+            .child(self.caption("\u{e921}", WindowControlArea::Min))
+            .child(self.caption(
+                if w.is_maximized() { "\u{e923}" } else { "\u{e922}" },
+                WindowControlArea::Max,
+            ))
+            .child(self.caption("\u{e8bb}", WindowControlArea::Close))
     }
-    fn card(&self, i: usize, c: &Clip, width: f32, cx: &Context<Self>) -> AnyElement {
-        let name = title(&c.path);
-        let size = format!("{:.1}", c.size as f64 / 1_000_000.).replace('.', ",");
-        let mut meta = format!("{size} Mo");
-        if let Some(d) = date(&name) {
-            meta.push_str(&format!("  •  {d}"))
-        }
-        let path = c.path.clone();
-        let remove = path.clone();
-        let poster = row()
+    fn rail_button(
+        &self,
+        id: &'static str,
+        glyph: &'static str,
+        active: bool,
+        on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        self.ui
+            .interactive(
+                row()
+                    .id(id)
+                    .justify_center()
+                    .size(px(42.))
+                    .rounded_full()
+                    .text_color(rgb(if active { self.ui.ink } else { self.ui.gray }))
+                    .when(active, |s| s.bg(rgb(self.ui.control))),
+            )
+            .child(symbol(glyph).text_size(px(20.)))
+            .on_click(cx.listener(move |v, _, w, cx| on_click(v, w, cx)))
+    }
+    fn rail(&self, cx: &Context<Self>) -> Div {
+        column()
+            .flex_none()
+            .w(px(RAIL))
+            .h_full()
+            .items_center()
+            .py(px(14.))
+            .gap(px(10.))
+            .bg(self.ui.material())
+            .child(self.rail_button(
+                "nav-clips",
+                "\u{e80f}",
+                self.options.is_none(),
+                |v, _, cx| {
+                    v.listening = false;
+                    v.options = None;
+                    v.close_editor(cx)
+                },
+                cx,
+            ))
+            .child(self.rail_button(
+                "nav-folder",
+                "\u{e838}",
+                false,
+                |_, _, cx| {
+                    if let Err(e) = std::process::Command::new("explorer.exe")
+                        .arg(sys::folder())
+                        .spawn()
+                    {
+                        notify(cx, e.to_string())
+                    }
+                },
+                cx,
+            ))
+            .child(div().flex_1())
+            .child(self.rail_button(
+                "nav-settings",
+                "\u{e713}",
+                self.options.is_some(),
+                |v, _, cx| {
+                    if v.options.is_none() {
+                        v.open_options(cx)
+                    }
+                },
+                cx,
+            ))
+    }
+    fn poster(&self, c: &Clip, width: f32) -> Div {
+        row()
             .relative()
             .justify_center()
-            .w_full()
-            .h(px(width * 9. / 16.))
-            .rounded_t(px(18.))
-            .bg(rgb(self.ui.control))
+            .w(px(width))
+            .h(px((width * 9. / 16.).floor()))
+            .flex_none()
+            .rounded(px(14.))
+            .overflow_hidden()
+            .bg(rgb(self.ui.panel))
             .text_color(rgb(self.ui.gray))
             .map(|el| {
-                if let Some(p) = &c.poster {
-                    el.child(
-                        img(p.clone())
-                            .size_full()
-                            .rounded_t(px(18.))
-                            .object_fit(ObjectFit::Cover),
-                    )
+                let live = self.hero.frame.as_ref().filter(|_| self.hero.path == c.path);
+                if let Some(p) = live.or(c.poster.as_ref()) {
+                    el.child(img(p.clone()).size_full().object_fit(ObjectFit::Cover))
                 } else {
                     el.child(if c.loaded {
-                        "Aperçu indisponible"
+                        "Preview unavailable"
                     } else {
-                        "Chargement…"
+                        "Loading…"
                     })
                 }
             })
@@ -420,338 +602,242 @@ impl Library {
                 el.child(
                     div()
                         .absolute()
-                        .bottom(px(9.))
-                        .right(px(9.))
-                        .rounded(px(5.))
-                        .bg(rgba(0x060609dc))
+                        .bottom(px(8.))
+                        .right(px(8.))
+                        .rounded_full()
+                        .bg(rgba(0x000000d9))
                         .text_color(rgb(0xffffff))
                         .text_size(px(12.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .px(px(7.))
+                        .font_weight(FontWeight::BOLD)
+                        .px(px(9.))
                         .py(px(2.))
                         .child(clock(c.duration + HNS / 2)),
                 )
-            });
-        self.ui
-            .surface()
+            })
+    }
+    fn meta(&self, c: &Clip) -> String {
+        let size = format!("{:.1}", c.size as f64 / 1_000_000.);
+        let mut meta = format!("{size} MB");
+        if let Some(d) = date(&title(&c.path)) {
+            meta.push_str(&format!("  •  {d}"))
+        }
+        meta
+    }
+    fn copy_clip(path: PathBuf, cx: &mut App) {
+        match sys::copy_file(&path) {
+            Ok(()) => notify(cx, "Clip copied"),
+            Err(e) => notify(cx, e.to_string()),
+        }
+    }
+    fn delete_clip(&mut self, path: &Path, cx: &mut Context<Self>) {
+        match sys::recycle(path) {
+            Ok(()) => self.refresh(cx),
+            Err(e) => notify(cx, e.to_string()),
+        }
+    }
+    /// Newest clip, shown large with its actions beside it.
+    fn latest(&self, c: &Clip, width: f32, cx: &Context<Self>) -> AnyElement {
+        let wide = width >= 760.;
+        let pw = if wide { (width * 0.6).floor() } else { width };
+        let (copy, remove) = (c.path.clone(), c.path.clone());
+        let preview = self
+            .ui
+            .interactive(column().id(("clip", 0usize)).rounded(px(14.)))
+            .map(|el| self.grid_list.track(0, el))
+            .on_click(cx.listener(|v, _, w, cx| v.edit(0, w, cx)))
+            .child(self.poster(c, pw));
+        let info = column()
+            .flex_1()
+            .min_w_0()
+            .gap(px(14.))
+            .justify_center()
+            .child(
+                row()
+                    .gap(px(8.))
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(self.ui.accent))
+                    .child(div().size(px(6.)).rounded_full().bg(rgb(self.ui.accent)))
+                    .child("Latest clip"),
+            )
+            .child(
+                div()
+                    .text_size(px(26.))
+                    .font_weight(FontWeight::BOLD)
+                    .line_height(px(32.))
+                    .child(title(&c.path)),
+            )
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .text_color(rgb(self.ui.gray))
+                    .child(self.meta(c)),
+            )
+            .child(
+                row()
+                    .gap(px(10.))
+                    .pt(px(6.))
+                    .child(
+                        self.ui
+                            .primary(("copy", 0usize), "Copy")
+                            .map(|el| self.grid_list.track(1, el))
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                Self::copy_clip(copy.clone(), cx)
+                            })),
+                    )
+                    .child(
+                        self.ui
+                            .button(("delete", 0usize), "Delete")
+                            .map(|el| self.grid_list.track(2, el))
+                            .text_color(rgb(self.ui.red))
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                v.delete_clip(&remove, cx)
+                            })),
+                    ),
+            );
+        div()
+            .flex()
+            .gap(px(28.))
+            .map(|el| if wide { el.flex_row() } else { el.flex_col() })
+            .child(preview)
+            .child(info)
+            .into_any_element()
+    }
+    fn card(&self, i: usize, c: &Clip, width: f32, cx: &Context<Self>) -> AnyElement {
+        let (copy, remove) = (c.path.clone(), c.path.clone());
+        let icon = |id: &'static str, glyph, slot| {
+            self.ui
+                .round((id, i), glyph, 32., false)
+                .map(|el| self.grid_list.track(3 * i + slot, el))
+        };
+        column()
             .w(px(width))
             .flex_none()
+            .gap(px(8.))
             .child(
                 self.ui
-                    .interactive(column().id(("clip", i)).rounded_t(px(18.)))
+                    .interactive(column().id(("clip", i)).rounded(px(14.)))
                     .map(|el| self.grid_list.track(3 * i, el))
-                    .on_click(cx.listener(move |v, _, _, cx| v.edit(i, cx)))
-                    .child(poster)
+                    .on_click(cx.listener(move |v, _, w, cx| v.edit(i, w, cx)))
+                    .child(self.poster(c, width)),
+            )
+            .child(
+                row()
+                    .gap(px(8.))
+                    .px(px(2.))
                     .child(
                         column()
-                            .p(px(12.))
-                            .gap(px(4.))
+                            .flex_1()
+                            .min_w_0()
                             .child(
                                 div()
                                     .truncate()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(name),
+                                    .text_size(px(14.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .child(title(&c.path)),
                             )
                             .child(
                                 div()
                                     .truncate()
                                     .text_size(px(12.))
                                     .text_color(rgb(self.ui.gray))
-                                    .child(meta),
+                                    .child(self.meta(c)),
                             ),
-                    ),
-            )
-            .child(
-                row()
-                    .px(px(12.))
-                    .pb(px(12.))
-                    .justify_between()
-                    .child(
-                        self.ui
-                            .button(("copy", i), "Copier")
-                            .map(|el| self.grid_list.track(3 * i + 1, el))
-                            .text_color(rgb(self.ui.accent))
-                            .bg(rgb(self.ui.tint))
-                            .on_click(cx.listener(move |_, _, _, cx| {
-                                match sys::copy_file(&path) {
-                                    Ok(()) => notify(cx, "Clip copié"),
-                                    Err(e) => notify(cx, e.to_string()),
-                                }
-                            })),
                     )
+                    .child(icon("copy", "\u{e8c8}", 1).on_click(cx.listener(
+                        move |_, _, _, cx| Self::copy_clip(copy.clone(), cx),
+                    )))
                     .child(
-                        self.ui
-                            .button(("delete", i), "Supprimer")
-                            .map(|el| self.grid_list.track(3 * i + 2, el))
-                            .bg(rgb(self.ui.panel))
+                        icon("delete", "\u{e74d}", 2)
                             .text_color(rgb(self.ui.red))
                             .on_click(cx.listener(move |v, _, _, cx| {
-                                match sys::recycle(&remove) {
-                                    Ok(()) => v.refresh(cx),
-                                    Err(e) => notify(cx, e.to_string()),
-                                }
+                                v.delete_clip(&remove, cx)
                             })),
                     ),
             )
             .into_any_element()
     }
     fn grid(&self, width: f32, cx: &Context<Self>) -> AnyElement {
-        let available = (width - 48.).min(1600.);
-        let cols = ((available + 16.) / 300.).floor().max(1.);
-        let card_width = ((available + 16.) / cols - 16.).floor();
+        let available = (width - 64.).min(1200.);
+        let cols = ((available + 20.) / 280.).floor().max(1.);
+        let card_width = ((available + 20.) / cols - 20.).floor();
+        let cfg = &cx.global::<AppState>().cfg;
+        let heading = |text: &'static str| {
+            row()
+                .gap(px(10.))
+                .items_baseline()
+                .child(
+                    div()
+                        .text_size(px(15.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(text),
+                )
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .text_color(rgb(self.ui.gray))
+                        .child(self.clips.len().saturating_sub(1).to_string()),
+                )
+        };
+        let list = column()
+            .w_full()
+            .gap(px(32.))
+            .map(|el| match self.clips.split_first() {
+                None => el.child(
+                    column()
+                        .items_center()
+                        .pt(px(72.))
+                        .gap(px(18.))
+                        .child(self.ui.keys(&cfg.hotkey).mb(px(10.)))
+                        .child(
+                            div()
+                                .text_size(px(22.))
+                                .font_weight(FontWeight::BOLD)
+                                .child("No clips yet"),
+                        )
+                        .child(
+                            div().text_color(rgb(self.ui.gray)).child(format!(
+                                "Press the shortcut to keep the last {} seconds.",
+                                cfg.buffer_secs
+                            )),
+                        ),
+                ),
+                Some((first, rest)) => el
+                    .child(self.latest(first, available, cx))
+                    .when(!rest.is_empty(), |el| {
+                        el.child(
+                            column().gap(px(16.)).child(heading("Earlier")).child(
+                                div().flex().flex_wrap().gap(px(20.)).children(
+                                    rest.iter()
+                                        .enumerate()
+                                        .map(|(k, c)| self.card(k + 1, c, card_width, cx)),
+                                ),
+                            ),
+                        )
+                    }),
+            });
         column()
             .flex_1()
             .min_h_0()
-            .child(
-                row()
-                    .flex_none()
-                    .h(px(82.))
-                    .bg(rgb(self.ui.bg))
-                    .px(px(24.))
-                    .justify_between()
-                    .child(
-                        column()
-                            .min_w_0()
-                            .gap(px(2.))
-                            .child(
-                                row()
-                                    .gap(px(12.))
-                                    .child(
-                                        div()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_size(px(25.))
-                                            .child("Mes clips"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_color(rgb(self.ui.gray))
-                                            .rounded_full()
-                                            .px(px(9.))
-                                            .bg(rgb(self.ui.control))
-                                            .text_size(px(13.))
-                                            .child(self.clips.len().to_string()),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_size(px(12.))
-                                    .text_color(rgb(self.ui.gray))
-                                    .child(sys::folder().display().to_string()),
-                            ),
-                    )
-                    .child(
-                        row()
-                            .child(
-                                self.ui
-                                    .button("audio-options", "Audio")
-                                    .child(symbol("\u{e767}"))
-                                    .on_click(cx.listener(|v, _, _, cx| v.open_options(cx))),
-                            )
-                            .child(
-                                self.ui
-                                    .button("folder", "Ouvrir le dossier")
-                                    .child(symbol("\u{e838}"))
-                                    .on_click(|_, _, cx| {
-                                        if let Err(e) = std::process::Command::new("explorer.exe")
-                                            .arg(sys::folder())
-                                            .spawn()
-                                        {
-                                            notify(cx, e.to_string())
-                                        }
-                                    }),
-                            ),
-                    ),
-            )
+            .bg(rgb(self.ui.bg))
             .child(
                 div()
                     .id("scroll")
                     .track_scroll(&self.grid_list.scroll)
-                    .bg(rgb(self.ui.bg))
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .pt(px(6.))
-                    .px(px(24.))
-                    .pb(px(24.))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .max_w(px(1600.))
-                            .mx_auto()
-                            .gap(px(16.))
-                            .children(
-                                self.clips
-                                    .iter()
-                                    .enumerate()
-                                    .map(|(i, c)| self.card(i, c, card_width, cx)),
-                            ),
-                    )
-                    .when(self.clips.is_empty(), |el| {
-                        el.child(
-                            column()
-                                .items_center()
-                                .pt(px(24.))
-                                .gap(px(10.))
-                                .child(
-                                    row()
-                                        .size(px(56.))
-                                        .rounded(px(18.))
-                                        .bg(rgb(self.ui.tint))
-                                        .justify_center()
-                                        .child(
-                                            symbol("\u{e8b2}")
-                                                .text_color(rgb(self.ui.accent))
-                                                .text_size(px(28.)),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(19.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .child("Aucun clip pour le moment"),
-                                )
-                                .child(
-                                    row()
-                                        .child(self.ui.keys(&cx.global::<AppState>().cfg.hotkey))
-                                        .child(div().text_color(rgb(self.ui.gray)).child(format!(
-                                            "pour enregistrer les {} dernières secondes",
-                                            cx.global::<AppState>().cfg.buffer_secs
-                                        ))),
-                                ),
-                        )
-                    }),
+                    .pt(px(28.))
+                    .px(px(32.))
+                    .pb(px(40.))
+                    .child(list.max_w(px(1200.)).mx_auto()),
             )
-            .child(self.settings(width, cx))
             .into_any_element()
-    }
-    fn settings(&self, width: f32, cx: &Context<Self>) -> Div {
-        let cfg = &cx.global::<AppState>().cfg;
-        let stepper = |buffer: bool, label: &'static str, value: String| {
-            let step = |delta: i32| {
-                self.ui
-                    .button(
-                        (label, (delta + 1) as usize),
-                        if delta < 0 { "−" } else { "+" },
-                    )
-                    .w(px(28.))
-                    .px_0()
-                    .on_click(cx.listener(move |v, _, _, cx| {
-                        v.configure(
-                            |c| {
-                                if buffer {
-                                    c.buffer_secs =
-                                        (c.buffer_secs as i32 + delta * 5).clamp(5, 300) as _
-                                } else {
-                                    c.bitrate = (c.bitrate as i32 + delta).clamp(1, 50) as _
-                                }
-                            },
-                            cx,
-                        )
-                    }))
-            };
-            column()
-                .gap(px(6.))
-                .child(
-                    div()
-                        .text_color(rgb(self.ui.gray))
-                        .text_size(px(12.))
-                        .child(label),
-                )
-                .child(
-                    row()
-                        .child(step(-1))
-                        .child(div().min_w(px(54.)).text_center().child(value))
-                        .child(step(1)),
-                )
-        };
-        row()
-            .flex_none()
-            .flex_wrap()
-            .justify_between()
-            .gap(px(12.))
-            .px(px(24.))
-            .py(px(14.))
-            .bg(self.ui.material())
-            .shadow_sm()
-            .child(stepper(
-                true,
-                "Durée du clip",
-                format!("{} s", cfg.buffer_secs),
-            ))
-            .child(stepper(
-                false,
-                "Débit vidéo",
-                format!("{} Mb/s", cfg.bitrate),
-            ))
-            .child(
-                column()
-                    .gap(px(6.))
-                    .child(
-                        div()
-                            .text_color(rgb(self.ui.gray))
-                            .text_size(px(12.))
-                            .child("Raccourci"),
-                    )
-                    .child(
-                        self.ui
-                            .interactive(
-                                row()
-                                    .h(px(34.))
-                                    .id("capture-key")
-                                    .rounded(px(9.))
-                                    .px(px(5.)),
-                            )
-                            .on_click(cx.listener(|v, _, w, cx| {
-                                v.focus.focus(w, cx);
-                                v.listening = true;
-                                cx.notify()
-                            }))
-                            .map(|el| {
-                                if self.listening {
-                                    el.text_color(rgb(self.ui.green))
-                                        .child("Appuyez sur une touche…")
-                                } else {
-                                    el.child(self.ui.keys(&cfg.hotkey))
-                                }
-                            }),
-                    ),
-            )
-            .child(
-                self.ui
-                    .interactive(row().id("startup").h(px(34.)).px(px(6.)).rounded(px(10.)))
-                    .on_click(
-                        cx.listener(|v, _, _, cx| v.configure(|c| c.autostart = !c.autostart, cx)),
-                    )
-                    .child(
-                        row()
-                            .rounded_full()
-                            .w(px(40.))
-                            .h(px(24.))
-                            .px(px(3.))
-                            .bg(rgb(if cfg.autostart { 0x138550 } else { 0x777e8b }))
-                            .child(
-                                div()
-                                    .relative()
-                                    .left(px(16. * self.ui.knob))
-                                    .size(px(18.))
-                                    .rounded_full()
-                                    .shadow_sm()
-                                    .bg(rgb(0xffffff)),
-                            ),
-                    )
-                    .child(if width < 860. {
-                        "Au démarrage"
-                    } else {
-                        "Démarrer avec Windows"
-                    }),
-            )
     }
 }
 impl Render for Library {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let width = w.viewport_size().width.as_f32();
+        let width = w.viewport_size().width.as_f32() - RAIL;
         if let Some(options) = &mut self.options {
             // Each group also offers default, disconnected and disabled.
             options
@@ -765,31 +851,37 @@ impl Render for Library {
             self.focus.focus(w, cx);
             self.detail = detail;
         }
-        self.ui = self
-            .motion
-            .update(w, detail, cx.global::<AppState>().cfg.autostart);
+        let cfg = &cx.global::<AppState>().cfg;
+        self.ui = self.motion.update(w, cfg.autostart, &cfg.accent);
+        self.update_hero(w, cx);
         column()
             .overflow_hidden()
-            .when(self.ui.offset != 0., |el| el.bg(rgb(self.ui.bg)))
             .track_focus(&self.focus)
             .capture_key_down(cx.listener(Self::key))
             .size_full()
             .font_family("Segoe UI")
             .text_size(px(14.))
             .text_color(rgb(self.ui.ink))
-            .child(self.header(cx))
+            .child(self.titlebar(w, cx))
             .child(
-                column()
+                row()
+                    .w_full()
                     .flex_1()
                     .min_h_0()
-                    .relative()
-                    .left(px(self.ui.offset))
-                    .opacity(1. - self.ui.offset.abs() * 0.012)
-                    .child(match (&self.options, &self.editor) {
-                        (Some(o), _) => self.options_view(o, cx),
-                        (None, Some(e)) => self.editor_view(e, width, cx),
-                        (None, None) => self.grid(width, cx),
-                    }),
+                    .items_start()
+                    .gap_0()
+                    .child(self.rail(cx))
+                    .child(
+                        column()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .child(match (&self.options, &self.editor) {
+                                (Some(o), _) => self.options_view(o, width, cx),
+                                (None, Some(e)) => self.editor_view(e, width, cx),
+                                (None, None) => self.grid(width, cx),
+                            }),
+                    ),
             )
     }
 }

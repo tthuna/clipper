@@ -10,7 +10,7 @@ try {
     if ($LASTEXITCODE) { throw 'Unit tests failed' }
     if ($Record) {
         Write-Host 'Recording the primary display and system output for 13 seconds.'
-        $log = cargo test --locked -- --ignored --nocapture | Tee-Object -Variable output
+        $log = cargo test --locked replay_and_trim -- --ignored --nocapture | Tee-Object -Variable output
         $log | Out-Host
         if ($LASTEXITCODE) { throw 'Capture test failed' }
         $line = $output | Where-Object { $_ -like '*CLIPPER_TEST_DIR=*' } | Select-Object -Last 1

@@ -1,389 +1,192 @@
- <div align="center">
+<div align="center">
 
-# Clipper
+<h1><img src="./logo/banner-white.png" alt="Clipper" width="100%" /></h1>
 
-**Lightweight Windows 11 replay recorder with real-time audio mixing and instant clip editing.**
+**Native Windows 11 replay recorder that saves the last moments of your screen with one shortcut.**
 
-A native desktop recorder that continuously captures your screen, cursor, microphone and system audio, allowing you to save, preview, trim and export the last moments of your gameplay.
+![Version](https://img.shields.io/badge/version-0.1.0-c8f23a?style=flat-square&labelColor=0d0d10) [![Platform](https://img.shields.io/badge/platform-Windows%2011%20x64-4d71ff?style=flat-square&labelColor=0d0d10)](#prerequisites) [![Rust](https://img.shields.io/badge/rust-1.100.1-f74c00?style=flat-square&labelColor=0d0d10&logo=rust&logoColor=white)](#prerequisites) [![UI](https://img.shields.io/badge/ui-GPUI-7a4dff?style=flat-square&labelColor=0d0d10)](https://www.gpui.rs)
+
+[Features](#features) • [Architecture](#architecture) • [Getting Started](#getting-started) • [Usage](#usage) • [Configuration](#configuration) • [Testing](#testing) • [Building](#building) • [Limitations](#known-limitations)
 
 </div>
 
 ---
 
-## Overview
+> [!NOTE]
+> Clipper records the primary monitor, the system audio and the microphone from the moment it starts, and keeps recording when its window is closed. Footage stays in memory until you save a clip.
 
-Clipper is a Windows 11 desktop replay recorder built with Rust and GPUI.
+---
 
-It continuously records the primary monitor and mixes system audio (WASAPI loopback) with microphone input into a single audio track. Its rolling buffer lets you save recent footage without having to record manually.
+## Features
 
-The application runs in the system tray, keeping recording active even when its main window is closed.
+- **Instant replay**: press <kbd>Alt</kbd> + <kbd>C</kbd> to save the last 30 seconds, even while a game has focus.
+- **Ready to paste**: each saved clip goes to the clipboard as an MP4 file.
+- **Mixed audio**: system sound and microphone are recorded into one synchronized track, with a choice of device for each.
+- **Clip library**: browse, copy or delete clips. Deleted clips go to the Windows Recycle Bin.
+- **Clip editor**: preview a clip with sound, trim it on a timeline and export the selection without re-encoding.
+- **Background recording**: Clipper lives in the system tray and can start with Windows.
 
-### Key features
+---
 
-- **Instant replay** — Save the last 30 seconds with a configurable keyboard shortcut.
-- **Continuous capture** — Rolling video buffer with configurable duration and bitrate.
-- **Audio mixing** — Capture system audio and microphone input into one synchronized track.
-- **Clip editor** — Preview, trim and export recordings directly from the library.
-- **Hardware encoding** — Requests hardware video encoding through Media Foundation.
-- **Background recording** — Minimize the interface without interrupting capture.
-- **Windows startup** — Optionally launch Clipper automatically with Windows.
+## Architecture
 
-## Preview
+Clipper is a single Rust process built on [GPUI](https://www.gpui.rs). One thread captures and encodes the screen, short-lived workers prepare and finalize segments, and saving and trimming share the same remuxer, which copies compressed samples instead of encoding them again.
 
-TODO: Add screenshots of the library, audio settings and clip editor.
+```mermaid
+flowchart LR
+    M[Primary monitor] --> R[Recording thread]
+    S[System audio] --> X[48 kHz mix]
+    I[Microphone] --> X
+    X --> R
+    R --> E[H.264 + AAC encoder]
+    E --> B[(Segments in memory)]
+    B -->|Alt+C| U[Remuxer]
+    U --> C[MP4 clip]
+    C --> T[Clip editor]
+    T -->|Export| U
+```
+
+```
+clipper/
+├── src/
+│   ├── main.rs          # Entry point: config, app state, events, log file
+│   ├── recorder.rs      # Screen capture loop and rolling segment buffer
+│   ├── encoder.rs       # Media Foundation writer, 60 fps H.264 and AAC in memory
+│   ├── audio.rs         # WASAPI loopback and microphone, device list
+│   ├── pcm.rs           # Sample placement on the timeline and mixing
+│   ├── media.rs         # MP4 reading, thumbnails and the shared remuxer
+│   ├── player.rs        # Clip playback, video and sound in step
+│   ├── scrub.rs         # Frame previews while dragging the timeline
+│   ├── sys.rs           # Tray, global shortcut, clipboard, autostart, single instance
+│   ├── ui.rs            # Library window, title bar and keyboard input
+│   └── ui/              # Theme and motion, editor, settings, timeline
+├── scripts/
+│   ├── Verify.ps1       # Debug build, tests, optional capture check, release build
+│   └── Window.ps1       # Captures the Clipper window to a PNG
+├── logo/                # Banners, icon and symbol
+├── build.rs             # Embeds the icon in the executable
+└── Cargo.toml
+```
 
 ---
 
 ## Getting Started
 
-### Requirements
+### Prerequisites
 
-Clipper requires:
+- **Windows 11** x64 with an up-to-date GPU driver
+- **Rust** `1.100.1`, MSVC toolchain (GPUI does not compile on 1.98)
+- **Visual Studio C++ Build Tools**
+- **Windows SDK**, including `fxc.exe`
 
-- Windows 11 x64.
-- Media Foundation.
-- An up-to-date GPU driver.
-- Rust toolchain `1.100.1`.
-- Visual Studio C++ Build Tools.
-- Windows SDK including `fxc.exe`.
-- An x64 Developer PowerShell environment.
+Run the commands below from an x64 Developer PowerShell.
 
-### Build from source
-
-Clone the repository and build the release executable:
+### Setup
 
 ```powershell
+git clone https://github.com/tthuna/clipper.git
+cd clipper
+rustup override set 1.100.1
 cargo build --release --locked
 ```
 
-Launch Clipper:
+### Running
 
 ```powershell
+# Open the library and start recording
 .\target\release\clipper.exe
-```
 
-To start recording without opening the initial window:
-
-```powershell
+# Start recording in the tray, without a window
 .\target\release\clipper.exe --background
 ```
 
-### First launch
-
-Clipper runs in the system tray.
-
-- The red tray icon opens the recording library.
-- Closing the main window releases its UI resources without stopping recording.
-- Use **Quit** from the tray menu to stop recording and exit the application.
+Click the tray icon to open the library. Closing the window does not stop the recording: choose **Quit** in the tray menu for that. Launching Clipper again opens the library of the running instance.
 
 ---
 
-## Capture & Recording
+## Usage
 
-### Instant replay
+| Shortcut | Where | Action |
+|---|---|---|
+| <kbd>Alt</kbd> + <kbd>C</kbd> | Anywhere | Save the last replay |
+| <kbd>Space</kbd> | Editor | Play or pause the selection |
+| <kbd>←</kbd> / <kbd>→</kbd> | Editor | Move the playhead |
+| <kbd>Shift</kbd> + <kbd>←</kbd> / <kbd>→</kbd> | Editor | Move the start of the selection |
+| <kbd>Ctrl</kbd> + <kbd>←</kbd> / <kbd>→</kbd> | Editor | Move the end of the selection |
+| <kbd>Esc</kbd> | Editor, settings | Go back |
 
-<kbd>Alt</kbd> + <kbd>C</kbd> saves the most recent recording segment.
-
-| Setting | Default | Range |
-|---|---:|---:|
-| Replay duration | 30 seconds | 5–300 seconds |
-| Video bitrate | 8 Mb/s | 1–50 Mb/s |
-| Video frame rate | TODO | 1–50 Mb/s* |
-
-*The supplied configuration description does not specify a default frame-rate value. The documented bitrate range is 1–50 Mb/s.*
-
-Clips are saved to:
-
-```text
-%USERPROFILE%\Videos\Clipper
-```
-
-After saving, Clipper copies the MP4 to the clipboard so it can be pasted using <kbd>Ctrl</kbd> + <kbd>V</kbd>.
-
-If the clipboard is busy, the MP4 remains available on disk.
-
-### Keyboard shortcuts
-
-| Shortcut | Action |
-|---|---|
-| `Alt + C` | Save the last replay |
-| `Space` | Play or pause the current selection |
-| `Escape` | Cancel shortcut configuration |
-
-The replay shortcut is configurable from the settings bar. Select the desired keys and press a modified shortcut or an F-key to assign it.
-
-### Audio configuration
-
-Clipper combines system audio and microphone input into a single recording track.
-
-Open **Options audio** from the library to configure both devices.
-
-Each input supports:
-
-- Windows default device.
-- A specific audio device.
-- Disabled.
-
-Changes apply immediately and are persisted in the application configuration.
-
----
-
-## Clip Library & Editor
-
-Click a recording card to open its editor.
-
-### Trimming
-
-The timeline provides three interactive controls:
-
-- **White handles** — Define the beginning and end of the selection.
-- **Green playhead** — Select the preview position.
-- **Timeline** — Navigate through the recording.
-
-Releasing a handle or the playhead triggers still-frame decoding.
-
-Grabbing the timeline pauses playback.
-
-### Playback
-
-Select **Lire** or press <kbd>Space</kbd> to play the selected section from the current playhead.
-
-Playback characteristics:
-
-- Resolution: `1280 × 720`.
-- Audio: Enabled.
-- Output: Selected audio output device.
-- Late frames: Dropped to preserve playback timing.
-
-### Export
-
-Export creates a new file by copying compressed samples through the shared remuxing pipeline.
-
-The export begins at a video keyframe. Consequently, the actual cut can include approximately one additional second of footage.
-
-### Deletion
-
-Deleting a recording sends the file to the Windows Recycle Bin rather than immediately removing it permanently.
+Clips are saved to `%USERPROFILE%\Videos\Clipper` at 60 fps, in the resolution of the primary monitor. An export creates a new file ending in `_trim` and leaves the original untouched. Exports start on a video keyframe, so a cut can include up to about one extra second.
 
 ---
 
 ## Configuration
 
-Clipper stores its configuration in:
+Change these in **Settings**. They are stored in `%APPDATA%\Clipper\config.toml`.
 
-```text
-%APPDATA%\Clipper\config.toml
-```
+| Setting | Key | Default | Values |
+|---|---|---|---|
+| Replay duration | `buffer_secs` | `30` | 5 to 300 seconds |
+| Video bitrate | `bitrate` | `8` | 1 to 50 Mb/s |
+| Shortcut | `hotkey` | `Alt+C` | A key with a modifier, or F1 to F24 |
+| Audio output | `output_device` | Windows default | A device, or `off` |
+| Microphone | `input_device` | Windows default | A device, or `off` |
+| Accent color | `accent` | `Lime` | `Lime`, `Green`, `Cyan`, `Blue`, `Violet`, `Pink`, `Orange` or `Yellow` |
+| Start with Windows | `autostart` | `false` | `true` or `false` |
 
-The settings bar provides access to:
+Memory use grows with duration and bitrate. The video alone takes about 30 MB for 30 seconds at 8 Mb/s, and about 1.9 GB for 300 seconds at 50 Mb/s. Clipper also keeps the neighboring segments, so plan for more.
 
-- Replay buffer duration.
-- Video bitrate.
-- Keyboard shortcut.
-- Windows startup behavior.
+After moving the executable, launch it once from its new location to update the Windows startup entry.
 
-### Start with Windows
-
-Enabling **Démarrer avec Windows** creates an entry in:
-
-```text
-HKCU\Software\Microsoft\Windows\CurrentVersion\Run
-```
-
-The entry contains the quoted path to the current executable and the `--background` argument.
-
-**Important:** Disable this option before moving the executable. Otherwise, Windows may continue referencing its previous location.
+Errors are logged to `%APPDATA%\Clipper\clipper.log`.
 
 ---
 
-## Building & Verification
-
-### Verification script
-
-Clipper includes a PowerShell verification script:
+## Testing
 
 ```powershell
+# Unit tests
+cargo test --locked
+
+# Debug build, unit tests and release build
 .\scripts\Verify.ps1
-```
 
-This performs:
-
-- Debug build.
-- Release build.
-- Unit tests.
-
-For additional recording and UI verification:
-
-```powershell
+# Same, plus a real capture test, then launch Clipper
 .\scripts\Verify.ps1 -Record -Launch
 ```
 
-This also runs:
-
-```powershell
-cargo test --locked -- --ignored --nocapture
-```
-
-The recording test:
-
-1. Records a real 13-second sample.
-2. Checks consecutive 10-second saves.
-3. Performs a 2–5 second trim.
-4. Decodes a thumbnail.
-5. Launches the release application.
-
-Generated MP4 files remain in the temporary directory printed by the script.
-
 > [!WARNING]
-> Recording verification captures real desktop and audio content. Close sensitive windows and audio sources before running it.
+> `-Record` captures your real screen and sound for 13 seconds and leaves the MP4 files in a temporary folder. Close sensitive windows first.
 
-If `ffmpeg` and `ffprobe` are available on `PATH`, the script additionally checks decoding and compares audio and video durations with a 50 ms tolerance.
+With `ffmpeg` and `ffprobe` on `PATH`, `-Record` also decodes the files and checks that audio and video durations differ by 50 ms at most. This check expects a 1920 × 1080 primary monitor. Clipper itself needs neither tool.
 
-Neither FFmpeg nor FFprobe is required by the application itself.
+The other ignored tests are manual diagnostics. Most read a clip from `CLIPPER_TEST_CLIP`, and `trim_file` writes to `CLIPPER_TEST_OUT`.
 
-### UI verification
-
-To inspect the library layout:
+To capture the interface, run one of these, then bring Clipper to the front within five seconds:
 
 ```powershell
+# Library
 .\scripts\Window.ps1 grid
-```
 
-Bring Clipper to the foreground within five seconds.
-
-To inspect the editor:
-
-```powershell
+# Editor, with a clip already open
 .\scripts\Window.ps1 editor
 ```
 
-Open a clip before running this command.
-
-These scripts send no clicks. Keep the application fully visible because `CopyFromScreen` also captures overlays.
-
 ---
 
-## Performance & Resource Usage
+## Building
 
-Clipper uses a rolling recording buffer. Memory requirements increase with the configured buffer duration and video bitrate.
-
-### Video buffer estimates
-
-| Configuration | Approximate video storage |
-|---|---:|
-| 30 seconds at 8 Mb/s | 30 MB |
-| 300 seconds at 50 Mb/s | 1.88 GB |
-
-These estimates cover compressed video only. Audio and additional memory allocations are not included.
-
-Rotation also retains adjoining segments.
-
-### Measuring performance
-
-To measure the release process:
-
-1. Start Clipper in release mode.
-2. Close the application window while keeping recording active.
-3. Wait for two segment rotations.
-4. Open Windows Task Manager.
-5. Inspect CPU, working set and GPU Video Encode utilization.
-
-The following targets are currently unverified:
-
-| Metric | Target |
-|---|---:|
-| CPU usage | Below 1% |
-| GPU Video Encode | Approximately 13% |
-| Working set | Below 200 MB |
-
-Actual resource consumption depends on hardware, drivers and recording settings.
-
----
-
-## Implementation
-
-### Recording pipeline
-
-The recording thread owns the primary capture resources:
-
-- Frame pool.
-- Texture ring.
-- Active writer.
-
-Separate MTA workers handle writer preparation and finalization.
-
-### Audio synchronization
-
-Audio is placed on a 48 kHz timeline using WASAPI timestamps.
-
-- Audio gaps are filled with silence.
-- Each video frame corresponds to 800 stereo samples.
-- System audio and microphone input are mixed into a single track.
-
-### Editing pipeline
-
-The trimming and replay-save paths share the same remuxer.
-
-The editor requests ten timeline strip frames from a single decoder, while library grid images are stored in a window-owned memory cache.
-
-Rendering is event-driven.
-
-### Architecture overview
-
-```mermaid
-flowchart TD
-    A[Primary monitor] --> B[Recording thread]
-    C[System audio] --> D[Audio synchronization]
-    E[Microphone] --> D
-
-    B --> F[Frame pool / Texture ring]
-    D --> G[48 kHz audio timeline]
-
-    F --> H[Active writer]
-    G --> H
-
-    H --> I[Rolling recording segments]
-    I --> J[Replay save]
-    I --> K[Clip editor]
-
-    K --> L[Shared remuxer]
-    L --> M[Exported MP4]
-
-    N[Library UI] --> O[Window-owned image cache]
-    K --> P[Timeline decoder]
+```powershell
+cargo build --release --locked
 ```
 
-*Conceptual overview of the documented implementation; not a verified call graph.*
+The executable is written to `target\release\clipper.exe`.
 
 ---
 
 ## Known Limitations
 
-- Capture may leave a Windows recording border visible.
-- Windows may decline the requested frame interval.
-- Hardware encoding depends on the selected GPU adapter and driver support.
-- Changing the primary monitor or display resolution requires reopening Clipper.
-- Export cuts can include approximately one additional second because they begin at a video keyframe.
-- Performance targets have not yet been verified on native Windows hardware.
-
----
-
-## Verification Status
-
-Clipper is a standalone implementation.
-
-The source has passed Windows MSVC target type checking from Linux. However, the following still require native Windows verification:
-
-- Windows release binary execution.
-- GPU driver and hardware encoder behavior.
-- Real-time capture and audio synchronization.
-- Recording and editing integration tests.
-- CPU, memory and GPU performance measurements.
-
-Passing target type checking does not establish that the Windows application builds or runs successfully.
-
----
-
-## License
-
-TODO: Add the repository's verified license information and link to `LICENSE`.
+- Only the primary monitor is recorded. Restart Clipper after switching monitor or resolution if the recording does not follow.
+- Windows may show a border around the recorded screen, or deliver frames less often than requested.
+- Hardware encoding is requested, but depends on the GPU and its driver.
+- If capture fails, for example after a GPU driver reset, Clipper retries every five seconds.
+- CPU, GPU and total memory use have not been measured yet.

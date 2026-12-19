@@ -10,8 +10,8 @@ use futures::channel::mpsc;
 use std::{
     path::{Path, PathBuf},
     sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering::Relaxed},
+        Arc, OnceLock,
+        atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
     },
     thread,
     time::{Duration, Instant},
@@ -20,44 +20,66 @@ use windows::Win32::{Media::Audio::*, Media::MediaFoundation::*, System::Com::CL
 
 pub const W: u32 = 1280;
 pub const H: u32 = 720;
-/// Time for both decoders to open before the first frame is due.
+/// Least time for the audio device to open before the first frame is due.
 const LEAD: Duration = Duration::from_millis(250);
+/// Players with sound that are alive.
+static PLAYING: AtomicUsize = AtomicUsize::new(0);
+/// Blocks a background decoder during playback: together they starve the player.
+pub fn yield_to_playback() {
+    while PLAYING.load(Relaxed) > 0 {
+        thread::sleep(Duration::from_millis(20))
+    }
+}
 
-/// Stops both threads when dropped.
+/// Stops its threads when dropped.
 pub struct Player {
     stop: Arc<AtomicBool>,
+    muted: bool,
 }
 impl Drop for Player {
     fn drop(&mut self) {
-        self.stop.store(true, Relaxed)
+        self.stop.store(true, Relaxed);
+        if !self.muted {
+            PLAYING.fetch_sub(1, Relaxed);
+        }
     }
 }
-/// Plays `path` from `from` to `to` (100 ns units). The receiver yields
+/// Plays `path` from `from` to `to` (100 ns units), muted without an `output`.
+/// Sound gives playback priority over the background decoders. The receiver yields
 /// (timestamp, W×H BGRA pixels) and closes when playback ends.
 pub fn play(
     path: PathBuf,
     from: i64,
     to: i64,
-    output: String,
+    output: Option<String>,
 ) -> (Player, mpsc::Receiver<(i64, Vec<u8>)>) {
     let stop = Arc::new(AtomicBool::new(false));
     let (mut tx, rx) = mpsc::channel(1);
-    let t0 = Instant::now() + LEAD;
+    let muted = output.is_none();
+    if !muted {
+        PLAYING.fetch_add(1, Relaxed);
+    }
+    let floor = Instant::now() + LEAD;
+    // Set once the first frame is decoded, so a slow start delays playback instead of dropping frames.
+    let clock = Arc::new(OnceLock::new());
     {
-        let (path, stop) = (path.clone(), stop.clone());
+        let (path, stop, clock) = (path.clone(), stop.clone(), clock.clone());
         thread::spawn(move || {
-            let Ok(_com) = media::com_init() else { return };
-            let _ = video(&path, from, to, t0, &stop, &mut tx);
+            if let Ok(_com) = media::com_init() {
+                let _ = video(&path, from, to, floor, &clock, &stop, &mut tx);
+            }
+            // Never leave the sound waiting after a failure.
+            let _ = clock.set(Instant::now());
         });
     }
-    {
+    if let Some(output) = output {
         let stop = stop.clone();
         thread::spawn(move || {
             let Ok(_com) = media::com_init() else { return };
-            let _ = sound(&path, from, to, &output, t0, &stop);
+            let _ = sound(&path, from, to, &output, &clock, &stop);
         });
     }
-    (Player { stop }, rx)
+    (Player { stop, muted }, rx)
 }
 fn at(t0: Instant, offset: i64) -> Instant {
     t0 + Duration::from_nanos(offset.max(0) as u64 * 100)
@@ -66,7 +88,8 @@ fn video(
     path: &Path,
     from: i64,
     to: i64,
-    t0: Instant,
+    floor: Instant,
+    clock: &OnceLock<Instant>,
     stop: &AtomicBool,
     tx: &mut mpsc::Sender<(i64, Vec<u8>)>,
 ) -> Result<()> {
@@ -82,6 +105,7 @@ fn video(
         if t + HNS / 60 <= from {
             continue;
         }
+        let t0 = *clock.get_or_init(|| Instant::now().max(floor));
         let due = at(t0, t - from);
         let now = Instant::now();
         if now > due + Duration::from_millis(40) {
@@ -99,7 +123,14 @@ fn video(
     }
     Ok(())
 }
-fn sound(path: &Path, from: i64, to: i64, output: &str, t0: Instant, stop: &AtomicBool) -> Result<()> {
+fn sound(
+    path: &Path,
+    from: i64,
+    to: i64,
+    output: &str,
+    clock: &OnceLock<Instant>,
+    stop: &AtomicBool,
+) -> Result<()> {
     unsafe {
         let r = media::reader_from_path(path, None)?;
         r.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as _, false)?;
@@ -156,10 +187,8 @@ fn sound(path: &Path, from: i64, to: i64, output: &str, t0: Instant, stop: &Atom
                 left -= n;
             }
             if !started {
-                let now = Instant::now();
-                if t0 > now {
-                    thread::sleep(t0 - now)
-                }
+                let t0 = *clock.wait();
+                thread::sleep(t0.saturating_duration_since(Instant::now()));
                 c.Start()?;
                 started = true;
             }
