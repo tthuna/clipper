@@ -21,8 +21,14 @@ use windows::{
     },
     Win32::{
         Foundation::*,
-        Graphics::{Direct3D::*, Direct3D11::*, Dxgi::IDXGIDevice, Gdi::*},
+        Graphics::{
+            Direct3D::*,
+            Direct3D11::*,
+            Dxgi::{IDXGIDevice, IDXGISurface1},
+            Gdi::*,
+        },
         Media::MediaFoundation::*,
+        UI::WindowsAndMessaging::*,
         System::WinRT::{Direct3D11::*, Graphics::Capture::*},
     },
     core::{Interface, factory},
@@ -63,6 +69,38 @@ fn collect(
         segments.pop_front();
     }
     Ok(())
+}
+/// Windows Graphics Capture leaves the cursor out when a fullscreen game is
+/// presented directly (independent flip, as Minecraft does): paint it ourselves.
+/// Drawn over a cursor that was already captured, it lands on the same pixels.
+fn draw_cursor(texture: &ID3D11Texture2D) {
+    unsafe {
+        let mut info = CURSORINFO {
+            cbSize: size_of::<CURSORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetCursorInfo(&mut info).is_err() || info.flags.0 & CURSOR_SHOWING.0 == 0 {
+            return;
+        }
+        let mut icon = ICONINFO::default();
+        if GetIconInfo(info.hCursor.into(), &mut icon).is_err() {
+            return;
+        }
+        let (x, y) = (
+            info.ptScreenPos.x - icon.xHotspot as i32,
+            info.ptScreenPos.y - icon.yHotspot as i32,
+        );
+        let _ = DeleteObject(icon.hbmMask.into());
+        let _ = DeleteObject(icon.hbmColor.into());
+        let Ok(surface) = texture.cast::<IDXGISurface1>() else {
+            return;
+        };
+        let Ok(dc) = surface.GetDC(false) else {
+            return;
+        };
+        let _ = DrawIconEx(dc, x, y, info.hCursor.into(), 0, 0, 0, None, DI_NORMAL);
+        let _ = surface.ReleaseDC(None);
+    }
 }
 /// Records until `Stop`. A GPU driver reset or a display change makes `record`
 /// fail: report it, then start again with the latest settings.
@@ -202,8 +240,8 @@ pub fn record(rx: &Receiver<Request>, cfg: &mut Config, ready: impl FnOnce()) ->
                 if textures.is_empty() {
                     let mut desc = D3D11_TEXTURE2D_DESC::default();
                     src.GetDesc(&mut desc);
-                    desc.MiscFlags = 0;
-                    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE.0 as _;
+                    desc.MiscFlags = D3D11_RESOURCE_MISC_GDI_COMPATIBLE.0 as _;
+                    desc.BindFlags = (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as _;
                     for _ in 0..8 {
                         let mut tex = None;
                         device.CreateTexture2D(&desc, None, Some(&mut tex))?;
@@ -212,6 +250,7 @@ pub fn record(rx: &Receiver<Request>, cfg: &mut Config, ready: impl FnOnce()) ->
                 }
                 context.CopyResource(&textures[index], &src);
                 f.Close()?;
+                draw_cursor(&textures[index]);
             } else if textures.is_empty() {
                 if let Some((_, s)) = pending_save.take() {
                     let _ = s.send(Err(anyhow::anyhow!("Waiting for first frame")));
