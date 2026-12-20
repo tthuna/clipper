@@ -16,7 +16,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use windows::Win32::{Media::Audio::*, Media::MediaFoundation::*, System::Com::CLSCTX_ALL};
+use windows::Win32::{Media::Audio::*, System::Com::CLSCTX_ALL};
 
 pub const W: u32 = 1280;
 pub const H: u32 = 720;
@@ -132,16 +132,7 @@ fn sound(
     stop: &AtomicBool,
 ) -> Result<()> {
     unsafe {
-        let r = media::reader_from_path(path, None)?;
-        r.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as _, false)?;
-        r.SetStreamSelection(AUDIO, true)?;
-        let t = media::ty(&MFMediaType_Audio, &MFAudioFormat_PCM)?;
-        t.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2)?;
-        t.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, 48000)?;
-        t.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
-        t.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, 4)?;
-        t.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 192000)?;
-        r.SetCurrentMediaType(AUDIO, None, &t)?;
+        let r = media::audio_reader(path)?;
         if from > 0 {
             media::seek(&r, from)?
         }
@@ -159,7 +150,7 @@ fn sound(
         )?;
         let render: IAudioRenderClient = c.GetService()?;
         let size = c.GetBufferSize()? as usize;
-        let mut left = ((to - from) as i128 * 48000 / HNS as i128) as usize;
+        let mut left = audio::frames_at(to - from) as usize;
         let mut pending: Vec<u8> = vec![];
         let (mut done, mut started) = (false, false);
         while !stop.load(Relaxed) {
@@ -169,11 +160,7 @@ fn sound(
                     None => done = true,
                     Some((_, t, s)) => {
                         let bytes = media::sample_bytes(&s)?;
-                        let skip = if t < from {
-                            ((from - t) as i128 * 48000 / HNS as i128) as usize * 4
-                        } else {
-                            0
-                        };
+                        let skip = audio::frames_at((from - t).max(0)) as usize * 4;
                         pending.extend_from_slice(bytes.get(skip..).unwrap_or_default());
                     }
                 }

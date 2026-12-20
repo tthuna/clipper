@@ -72,7 +72,7 @@ pub fn devices(flow: EDataFlow) -> Result<Vec<(String, String)>> {
                 .unwrap_or_else(|| id.clone());
             out.push((id, name));
         }
-        out.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()));
+        out.sort_by_key(|d| d.1.to_lowercase());
         Ok(out)
     }
 }
@@ -85,7 +85,7 @@ struct Device {
 /// Within this distance a packet is treated as contiguous with the previous
 /// one: timestamp rounding jitter must not leave gaps or overlaps (clicks).
 const JITTER: i64 = 480;
-fn frames_at(hns: i64) -> i64 {
+pub fn frames_at(hns: i64) -> i64 {
     (hns as i128 * 48000 / HNS as i128) as i64
 }
 impl Device {

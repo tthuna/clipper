@@ -6,7 +6,7 @@
 
 ![Version](https://img.shields.io/badge/version-0.1.0-c8f23a?style=flat-square&labelColor=0d0d10) [![Platform](https://img.shields.io/badge/platform-Windows%2011%20x64-4d71ff?style=flat-square&labelColor=0d0d10)](#prerequisites) [![Rust](https://img.shields.io/badge/rust-1.100.1-f74c00?style=flat-square&labelColor=0d0d10&logo=rust&logoColor=white)](#prerequisites) [![UI](https://img.shields.io/badge/ui-GPUI-7a4dff?style=flat-square&labelColor=0d0d10)](https://www.gpui.rs)
 
-[Features](#features) • [Architecture](#architecture) • [Getting Started](#getting-started) • [Usage](#usage) • [Configuration](#configuration) • [Testing](#testing) • [Building](#building) • [Limitations](#known-limitations)
+[Features](#features) • [Getting Started](#getting-started) • [Usage](#usage)
 
 </div>
 

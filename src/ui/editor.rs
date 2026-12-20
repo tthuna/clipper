@@ -1,8 +1,4 @@
 use super::*;
-/// Width of the action panel, in logical pixels.
-fn panel_width(page: f32) -> f32 {
-    if page < 800. { 260. } else { 320. }
-}
 impl Library {
     pub(super) fn edit(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(c) = self.clips.get(index) else {
@@ -21,23 +17,17 @@ impl Library {
         }
         self.listening = false;
         let line = Timeline::new(c.duration);
-        let positions = line.strip_positions();
-        let path = c.path.clone();
+        let (path, duration) = (c.path.clone(), c.duration);
         let task = cx.background_spawn(async move {
-            let _com = media::com_init().ok()?;
-            let frames = media::thumbnails(&path, &positions, 160, 90).ok()?;
-            Some(
-                frames
-                    .into_iter()
-                    .filter_map(|b| picture(b, 160, 90))
-                    .collect(),
-            )
+            let _com = media::com_init()?;
+            media::peaks(&path, duration)
         });
-        let strip_task = cx.spawn(async move |this, cx| {
-            let frames = task.await;
+        let peaks_task = cx.spawn(async move |this, cx| {
+            // A clip without a sound track looks like a silent one.
+            let peaks = task.await.unwrap_or_else(|_| vec![0]);
             let _ = this.update(cx, |v, cx| {
                 if let Some(e) = &mut v.editor {
-                    e.strip = frames.unwrap_or_default();
+                    e.peaks = peaks.into();
                     cx.notify()
                 }
             });
@@ -57,10 +47,7 @@ impl Library {
                         && e.want == Some(pos)
                     {
                         e.failed = false;
-                        // Free the previous frame's GPU texture, or the atlas grows every frame.
-                        if let Some(old) = e.preview.replace(pic) {
-                            cx.drop_image(old, Some(window));
-                        }
+                        replace(&mut e.preview, pic, window, cx);
                         cx.notify()
                     }
                 });
@@ -82,12 +69,12 @@ impl Library {
             path: c.path.clone(),
             line,
             bounds: Rc::default(),
-            strip: vec![],
+            peaks: Rc::default(),
             preview: c.poster.clone(),
             scrub,
             want,
             _preview_task: preview_task,
-            _strip_task: Some(strip_task),
+            _peaks_task: peaks_task,
             busy: false,
             failed: false,
             playback: None,
@@ -143,10 +130,7 @@ impl Library {
                 let alive = this.update_in(cx, |v, window, cx| {
                     if let Some(e) = &mut v.editor {
                         e.line.head = time.clamp(0, e.line.duration);
-                        // Free the previous frame's GPU texture, or the atlas grows every frame.
-                        if let Some(old) = e.preview.replace(pic) {
-                            cx.drop_image(old, Some(window));
-                        }
+                        replace(&mut e.preview, pic, window, cx);
                         cx.notify()
                     }
                 });
@@ -240,9 +224,7 @@ impl Library {
             .and_then(|b| picture(b, crate::scrub::DW, crate::scrub::DH))
         {
             e.failed = false;
-            if let Some(old) = e.preview.replace(pic) {
-                cx.drop_image(old, Some(window));
-            }
+            replace(&mut e.preview, pic, window, cx);
         }
     }
     pub(super) fn nudge(
@@ -377,6 +359,8 @@ impl Library {
                 )
                 .child(div().w(px(2.)).h(px(15.)).rounded_full().bg(rgb(self.ui.tint)))
         };
+        let peaks = e.peaks.clone();
+        let ink = rgb(self.ui.ink);
         let strip = div()
             .relative()
             .w_full()
@@ -385,18 +369,22 @@ impl Library {
             .overflow_hidden()
             .bg(rgb(self.ui.control))
             .child(
-                canvas(move |b, _, _| bounds.set(b), |_, _, _, _| {})
-                    .absolute()
-                    .size_full(),
+                canvas(
+                    move |b, _, _| bounds.set(b),
+                    move |b, _, w, _| {
+                        // Stand on the selection border, with some air above the loudest bar.
+                        let (floor, room) = (b.bottom() - px(2.), b.size.height - px(10.));
+                        let heights = bars(&peaks, b.size.width.as_f32());
+                        for (i, h) in heights.into_iter().enumerate() {
+                            let h = (room * h).max(px(2.));
+                            let at = point(b.left() + px(i as f32 * PITCH), floor - h);
+                            w.paint_quad(fill(Bounds::new(at, size(px(BAR), h)), ink));
+                        }
+                    },
+                )
+                .absolute()
+                .size_full(),
             )
-            .child(div().flex().size_full().children(e.strip.iter().map(|p| {
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .overflow_hidden()
-                    .child(img(p.clone()).size_full().object_fit(ObjectFit::Cover))
-            })))
             .child(
                 div()
                     .absolute()
@@ -576,10 +564,7 @@ impl Library {
                     .child(
                         self.ui
                             .button("copy-clip", "Copy the full clip")
-                            .on_click(move |_, _, cx| match sys::copy_file(&path) {
-                                Ok(()) => notify(cx, "Clip copied"),
-                                Err(e) => notify(cx, e.to_string()),
-                            }),
+                            .on_click(move |_, _, cx| Self::copy_clip(&path, cx)),
                     )
                     .child(
                         self.ui
@@ -681,7 +666,7 @@ impl Library {
             )
     }
     pub(super) fn editor_view(&self, e: &Editor, width: f32, cx: &Context<Self>) -> AnyElement {
-        let panel = panel_width(width);
+        let panel = if width < 800. { 260. } else { 320. };
         let main = width - panel;
         row()
             .items_start()

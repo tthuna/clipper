@@ -171,7 +171,7 @@ fn save(cx: &mut App) {
             if let Some(w) = s.window {
                 let _ = w.update(cx, |v, _, cx| v.refresh(cx));
             }
-            if matches!(result, Ok(_)) {
+            if result.is_ok() {
                 sys::chime();
             }
             notify(
@@ -344,102 +344,6 @@ mod capture_test {
         let frame = media::thumbnail(&clip, HNS, 160, 90)?;
         assert_eq!(frame.len(), 160 * 90 * 4);
         assert!(frame.chunks_exact(4).all(|pixel| pixel[3] == 255));
-        Ok(())
-    }
-    #[test]
-    #[ignore = "Reports dropouts in the audio of the MP4 in CLIPPER_TEST_CLIP"]
-    fn audio_dropouts() -> Result<()> {
-        let _com = media::com_init()?;
-        unsafe {
-            MFStartup(MF_VERSION, MFSTARTUP_FULL)?;
-            let path = PathBuf::from(std::env::var("CLIPPER_TEST_CLIP")?);
-            let r = media::reader_from_path(&path, None)?;
-            r.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as _, false)?;
-            r.SetStreamSelection(media::AUDIO, true)?;
-            let t = media::ty(&MFMediaType_Audio, &MFAudioFormat_PCM)?;
-            t.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
-            r.SetCurrentMediaType(media::AUDIO, None, &t)?;
-            let mut pcm: Vec<i16> = vec![];
-            let mut expected = None;
-            while let Some((_, ts, s)) = media::next(&r, media::AUDIO)? {
-                if let Some(e) = expected
-                    && (ts - e as i64).abs() > HNS / 1000
-                {
-                    println!("TIMESTAMP JUMP at {:.3}s: {:+.1} ms", ts as f64 / 1e7, (ts - e) as f64 / 1e4);
-                }
-                let b = media::sample_bytes(&s)?;
-                expected = Some(ts + (b.len() / 4) as i64 * HNS / 48000);
-                pcm.extend(b.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])));
-            }
-            let frames: Vec<i32> = pcm.chunks_exact(2).map(|f| f[0] as i32).collect();
-            println!("AUDIO {} frames = {:.2}s", frames.len(), frames.len() as f64 / 48000.);
-            // Runs of exact zeros (>= 1 ms) surrounded by signal: inserted silence.
-            let (mut run, mut gaps) = (0usize, 0);
-            for (i, &v) in frames.iter().enumerate() {
-                if v == 0 {
-                    run += 1;
-                    continue;
-                }
-                if run >= 48 && i > run && gaps < 40 {
-                    println!("GAP {:.3}s len {:.1} ms", (i - run) as f64 / 48000., run as f64 / 48.);
-                    gaps += 1;
-                }
-                run = 0;
-            }
-            // Clicks: second differences far above their local level.
-            let d2: Vec<i32> = frames.windows(3).map(|w| (w[2] - 2 * w[1] + w[0]).abs()).collect();
-            let mut clicks = vec![];
-            for (k, w) in d2.chunks(480).enumerate() {
-                let mut s = w.to_vec();
-                s.sort_unstable();
-                let med = s[s.len() / 2].max(4);
-                for (j, &v) in w.iter().enumerate() {
-                    if v > med * 12 {
-                        clicks.push(k * 480 + j + 1);
-                    }
-                }
-            }
-            println!("CLICKS {} ({:.1}/s)", clicks.len(), clicks.len() as f64 / (frames.len() as f64 / 48000.));
-            let mut hist = std::collections::BTreeMap::new();
-            for p in clicks.windows(2) {
-                *hist.entry(p[1] - p[0]).or_insert(0) += 1;
-            }
-            let mut common: Vec<_> = hist.into_iter().collect();
-            common.sort_by_key(|e| std::cmp::Reverse(e.1));
-            println!("CLICK INTERVALS (samples: count) {:?}", &common[..common.len().min(12)]);
-            let mut phase = std::collections::BTreeMap::new();
-            for p in &clicks {
-                *phase.entry(p % 800).or_insert(0) += 1;
-            }
-            let mut phase: Vec<_> = phase.into_iter().collect();
-            phase.sort_by_key(|e| std::cmp::Reverse(e.1));
-            println!("CLICK PHASE mod 800 {:?}", &phase[..phase.len().min(8)]);
-            // Per 100 ms: RMS and count of large sample-to-sample jumps.
-            for (k, w) in frames.chunks(4800).enumerate() {
-                let rms = (w.iter().map(|&v| (v as f64).powi(2)).sum::<f64>() / w.len() as f64).sqrt();
-                let jumps = w.windows(2).filter(|p| (p[1] - p[0]).abs() > 8000).count();
-                let zeros = w.iter().filter(|&&v| v == 0).count();
-                println!("T {:5.1}s rms {:7.0} jumps {:4} zeros {:5}", k as f64 / 10., rms, jumps, zeros);
-            }
-        }
-        Ok(())
-    }
-    #[test]
-    #[ignore = "Trims the MP4 in CLIPPER_TEST_CLIP into CLIPPER_TEST_OUT"]
-    fn trim_file() -> Result<()> {
-        let _com = media::com_init()?;
-        unsafe {
-            MFStartup(MF_VERSION, MFSTARTUP_FULL)?;
-        }
-        let path = PathBuf::from(std::env::var("CLIPPER_TEST_CLIP")?);
-        let out = PathBuf::from(std::env::var("CLIPPER_TEST_OUT")?);
-        let _ = fs::remove_file(&out);
-        let d = media::duration(&path)?;
-        media::remux(&[Input::File(&path)], d / 4, d * 3 / 4, &out)?;
-        println!("TRIM ok {:.2}s", media::duration(&out)? as f64 / 1e7);
-        fs::remove_file(&out)?;
-        media::remux(&[Input::File(&path)], 0, d, &out)?;
-        println!("FULL ok {:.2}s", media::duration(&out)? as f64 / 1e7);
         Ok(())
     }
     #[test]

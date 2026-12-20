@@ -87,10 +87,6 @@ impl Timeline {
         self.head.min((self.duration - HNS / 30).max(0))
     }
 
-    pub fn strip_positions(&self) -> [i64; 10] {
-        std::array::from_fn(|i| self.duration * (2 * i as i64 + 1) / 20)
-    }
-
     pub fn step(&self) -> i64 {
         if self.duration <= 30 * HNS {
             2
@@ -100,6 +96,30 @@ impl Timeline {
             10
         }
     }
+}
+
+/// Width of a sound bar and distance from one bar to the next, in logical pixels.
+pub(super) const BAR: f32 = 3.;
+pub(super) const PITCH: f32 = 5.;
+/// Below 1 % of full scale a clip counts as silent: its noise is not blown up.
+const QUIET: u16 = 328;
+
+/// Height (0 to 1) of each bar of a strip `width` pixels wide. `peaks` covers the
+/// whole clip evenly, and its loudest value gives a full bar. A bar stands for the
+/// sound under its own pixels, so it lines up with the playhead at any width.
+pub(super) fn bars(peaks: &[u16], width: f32) -> Vec<f32> {
+    let Some(&loudest) = peaks.iter().max() else {
+        return vec![];
+    };
+    let scale = loudest.max(QUIET) as f32;
+    let slot = |x: f32| (x / width * peaks.len() as f32) as usize;
+    (0..((width + PITCH - BAR) / PITCH).max(0.) as usize)
+        .map(|i| {
+            let from = slot(i as f32 * PITCH).min(peaks.len() - 1);
+            let to = slot((i + 1) as f32 * PITCH).clamp(from + 1, peaks.len());
+            *peaks[from..to].iter().max().unwrap() as f32 / scale
+        })
+        .collect()
 }
 
 pub(super) fn clock(hns: i64) -> String {
@@ -137,8 +157,6 @@ mod tests {
         assert_eq!(t.time_at(340., 40., 900.), Some(10 * HNS));
         assert_eq!(t.time_at(950., 40., 900.), Some(30 * HNS));
         assert_eq!(t.time_at(35., 40., 0.), None);
-        assert_eq!(t.strip_positions()[0], HNS * 3 / 2);
-        assert_eq!(t.strip_positions()[9], HNS * 57 / 2);
     }
 
     #[test]
@@ -170,6 +188,30 @@ mod tests {
         t.begin(Target::End, 1);
         t.finish(0);
         assert_eq!((t.start, t.end, t.preview_at()), (0, 1, 0));
-        assert_eq!(t.strip_positions(), [0; 10]);
+    }
+
+    #[test]
+    fn bars_follow_the_width_and_the_loudest_moment() {
+        // A single loud slice three quarters into the clip.
+        let mut peaks = vec![1000; 1000];
+        peaks[750] = 4000;
+        for width in [98., 500., 943., 2400.] {
+            let b = bars(&peaks, width);
+            assert_eq!(b.len(), ((width + 2.) / 5.) as usize);
+            let loud = b.iter().position(|&h| h == 1.).unwrap();
+            assert_eq!(loud, (0.7505 * width / PITCH) as usize, "{width}");
+            assert!(b.iter().enumerate().all(|(i, &h)| i == loud || h == 0.25));
+        }
+    }
+
+    #[test]
+    fn bars_survive_silence_and_short_clips() {
+        assert!(bars(&[], 500.).is_empty());
+        assert!(bars(&[0], 0.).is_empty());
+        assert_eq!(bars(&[0], 23.), [0.; 5]);
+        // Encoder noise stays near the floor instead of filling the strip.
+        assert!(bars(&[3; 50], 500.).iter().all(|&h| h < 0.01));
+        // Fewer slices than bars: neighbors share one.
+        assert_eq!(bars(&[1000, 500], 18.), [1., 1., 0.5, 0.5]);
     }
 }

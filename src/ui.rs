@@ -14,7 +14,7 @@ use std::{
     rc::Rc,
     sync::Arc,
 };
-use timeline::{Target, Timeline, clock, precise};
+use timeline::{BAR, PITCH, Target, Timeline, bars, clock, precise};
 mod design;
 use design::{Motion, Preferences, Theme};
 /// Width of the navigation rail, in logical pixels.
@@ -25,6 +25,12 @@ type Picture = Arc<RenderImage>;
 fn picture(bytes: Vec<u8>, w: u32, h: u32) -> Option<Picture> {
     let pixels = image::RgbaImage::from_raw(w, h, bytes)?;
     Some(Arc::new(RenderImage::new(vec![image::Frame::new(pixels)])))
+}
+/// Shows `pic` in `slot`. Frees the previous frame's GPU texture, or the atlas grows every frame.
+fn replace(slot: &mut Option<Picture>, pic: Picture, window: &mut Window, cx: &mut App) {
+    if let Some(old) = slot.replace(pic) {
+        cx.drop_image(old, Some(window));
+    }
 }
 fn row() -> Div {
     div().flex().items_center().gap(px(8.))
@@ -83,13 +89,7 @@ fn hotkey(k: &Keystroke) -> Option<String> {
         .strip_prefix('F')
         .and_then(|v| v.parse::<u8>().ok())
         .is_some_and(|n| (1..=24).contains(&n));
-    if !function
-        && (parts.is_empty()
-            || matches!(
-                key.as_str(),
-                "" | "SHIFT" | "CTRL" | "self.ui.control" | "ALT" | "SUPER"
-            ))
-    {
+    if !function && parts.is_empty() {
         return None;
     }
     parts.push(&key);
@@ -97,6 +97,13 @@ fn hotkey(k: &Keystroke) -> Option<String> {
     text.parse::<global_hotkey::hotkey::HotKey>()
         .ok()
         .map(|_| text)
+}
+fn meta(c: &Clip) -> String {
+    let size = c.size as f64 / 1_000_000.;
+    match date(&title(&c.path)) {
+        Some(d) => format!("{size:.1} MB  •  {d}"),
+        None => format!("{size:.1} MB"),
+    }
 }
 #[derive(Default)]
 struct Clip {
@@ -107,17 +114,42 @@ struct Clip {
     duration: i64,
     loaded: bool,
 }
+/// The saved clips, newest first, not decoded yet.
+fn scan() -> std::io::Result<Vec<Clip>> {
+    let mut clips = vec![];
+    for entry in std::fs::read_dir(sys::folder())?.flatten() {
+        let p = entry.path();
+        if !p.extension().is_some_and(|x| x.eq_ignore_ascii_case("mp4"))
+            || p.to_string_lossy().ends_with(".partial.mp4")
+        {
+            continue;
+        }
+        if let Ok(m) = entry.metadata()
+            && m.is_file()
+        {
+            clips.push(Clip {
+                path: p,
+                size: m.len(),
+                modified: m.modified().ok(),
+                ..Default::default()
+            });
+        }
+    }
+    clips.sort_by_key(|c| std::cmp::Reverse(c.modified));
+    Ok(clips)
+}
 struct Editor {
     path: PathBuf,
     line: Timeline,
     bounds: Rc<Cell<Bounds<Pixels>>>,
-    strip: Vec<Picture>,
+    /// Loudness over the clip for the sound strip. Empty until it is decoded.
+    peaks: Rc<[u16]>,
     preview: Option<Picture>,
     scrub: crate::scrub::Scrubber,
     /// Position of the exact frame being decoded; other frames are stale.
     want: Option<i64>,
     _preview_task: Task<()>,
-    _strip_task: Option<Task<()>>,
+    _peaks_task: Task<()>,
     busy: bool,
     failed: bool,
     playback: Option<Playback>,
@@ -201,18 +233,8 @@ impl Library {
                         .await;
                     let seen = cx
                         .background_spawn(async {
-                            let files = std::fs::read_dir(sys::folder()).ok()?;
-                            let mut seen = (0usize, None);
-                            for e in files.flatten() {
-                                let p = e.path();
-                                if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("mp4"))
-                                    && !p.to_string_lossy().ends_with(".partial.mp4")
-                                {
-                                    let m = e.metadata().ok()?.modified().ok();
-                                    seen = (seen.0 + 1, seen.1.max(m));
-                                }
-                            }
-                            Some(seen)
+                            let clips = scan().ok()?;
+                            Some((clips.len(), clips.first().and_then(|c| c.modified)))
                         })
                         .await;
                     if seen != last {
@@ -232,29 +254,7 @@ impl Library {
         v
     }
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
-        let files = cx.background_spawn(async {
-            let mut clips = vec![];
-            for entry in std::fs::read_dir(sys::folder())?.flatten() {
-                let p = entry.path();
-                if !p.extension().is_some_and(|x| x.eq_ignore_ascii_case("mp4"))
-                    || p.to_string_lossy().ends_with(".partial.mp4")
-                {
-                    continue;
-                }
-                if let Ok(m) = entry.metadata()
-                    && m.is_file()
-                {
-                    clips.push(Clip {
-                        path: p,
-                        size: m.len(),
-                        modified: m.modified().ok(),
-                        ..Default::default()
-                    });
-                }
-            }
-            clips.sort_by_key(|c| std::cmp::Reverse(c.modified));
-            Ok::<_, std::io::Error>(clips)
-        });
+        let files = cx.background_spawn(async { scan() });
         // The window owns this task. Decode one poster at a time, newest first.
         self.loading = Some(cx.spawn(async move |this, cx| {
             let result = files.await;
@@ -355,10 +355,7 @@ impl Library {
                     shown = true;
                     let alive = this.update_in(cx, |v, window, cx| {
                         v.hero.at = time;
-                        // Free the previous frame's GPU texture, or the atlas grows every frame.
-                        if let Some(old) = v.hero.frame.replace(pic) {
-                            cx.drop_image(old, Some(window));
-                        }
+                        replace(&mut v.hero.frame, pic, window, cx);
                         cx.notify()
                     });
                     if alive.is_err() {
@@ -408,10 +405,8 @@ impl Library {
                     }
                 }
                 "escape" if !e.is_held => {
-                    if self.options.is_some() {
-                        self.options = None;
-                    } else if self.editor.as_ref().is_some_and(|e| !e.busy) {
-                        self.editor = None;
+                    if self.options.take().is_none() {
+                        self.close_editor(cx)
                     }
                     cx.notify();
                 }
@@ -615,16 +610,8 @@ impl Library {
                 )
             })
     }
-    fn meta(&self, c: &Clip) -> String {
-        let size = format!("{:.1}", c.size as f64 / 1_000_000.);
-        let mut meta = format!("{size} MB");
-        if let Some(d) = date(&title(&c.path)) {
-            meta.push_str(&format!("  •  {d}"))
-        }
-        meta
-    }
-    fn copy_clip(path: PathBuf, cx: &mut App) {
-        match sys::copy_file(&path) {
+    fn copy_clip(path: &Path, cx: &App) {
+        match sys::copy_file(path) {
             Ok(()) => notify(cx, "Clip copied"),
             Err(e) => notify(cx, e.to_string()),
         }
@@ -671,7 +658,7 @@ impl Library {
                 div()
                     .text_size(px(13.))
                     .text_color(rgb(self.ui.gray))
-                    .child(self.meta(c)),
+                    .child(meta(c)),
             )
             .child(
                 row()
@@ -682,7 +669,7 @@ impl Library {
                             .primary(("copy", 0usize), "Copy")
                             .map(|el| self.grid_list.track(1, el))
                             .on_click(cx.listener(move |_, _, _, cx| {
-                                Self::copy_clip(copy.clone(), cx)
+                                Self::copy_clip(&copy, cx)
                             })),
                     )
                     .child(
@@ -741,11 +728,11 @@ impl Library {
                                     .truncate()
                                     .text_size(px(12.))
                                     .text_color(rgb(self.ui.gray))
-                                    .child(self.meta(c)),
+                                    .child(meta(c)),
                             ),
                     )
                     .child(icon("copy", "\u{e8c8}", 1).on_click(cx.listener(
-                        move |_, _, _, cx| Self::copy_clip(copy.clone(), cx),
+                        move |_, _, _, cx| Self::copy_clip(&copy, cx),
                     )))
                     .child(
                         icon("delete", "\u{e74d}", 2)
@@ -762,23 +749,21 @@ impl Library {
         let cols = ((available + 20.) / 280.).floor().max(1.);
         let card_width = ((available + 20.) / cols - 20.).floor();
         let cfg = &cx.global::<AppState>().cfg;
-        let heading = |text: &'static str| {
-            row()
-                .gap(px(10.))
-                .items_baseline()
-                .child(
-                    div()
-                        .text_size(px(15.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(text),
-                )
-                .child(
-                    div()
-                        .text_size(px(13.))
-                        .text_color(rgb(self.ui.gray))
-                        .child(self.clips.len().saturating_sub(1).to_string()),
-                )
-        };
+        let heading = row()
+            .gap(px(10.))
+            .items_baseline()
+            .child(
+                div()
+                    .text_size(px(15.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Earlier"),
+            )
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .text_color(rgb(self.ui.gray))
+                    .child(self.clips.len().saturating_sub(1).to_string()),
+            );
         let list = column()
             .w_full()
             .gap(px(32.))
@@ -806,7 +791,7 @@ impl Library {
                     .child(self.latest(first, available, cx))
                     .when(!rest.is_empty(), |el| {
                         el.child(
-                            column().gap(px(16.)).child(heading("Earlier")).child(
+                            column().gap(px(16.)).child(heading).child(
                                 div().flex().flex_wrap().gap(px(20.)).children(
                                     rest.iter()
                                         .enumerate()
@@ -907,6 +892,8 @@ mod tests {
         assert!(hotkey(&key).is_none());
         key.modifiers.alt = true;
         assert_eq!(hotkey(&key).as_deref(), Some("Alt+C"));
+        key.key = "control".into();
+        assert!(hotkey(&key).is_none());
         key.modifiers.alt = false;
         key.key = "f8".into();
         assert_eq!(hotkey(&key).as_deref(), Some("F8"));

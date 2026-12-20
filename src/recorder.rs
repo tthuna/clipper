@@ -231,8 +231,7 @@ pub fn record(rx: &Receiver<Request>, cfg: &mut Config, ready: impl FnOnce()) ->
                 }
             }
             let index = frame as usize % 8;
-            let current = pool.TryGetNextFrame().ok();
-            if let Some(f) = current {
+            if let Ok(f) = pool.TryGetNextFrame() {
                 let src: ID3D11Texture2D = f
                     .Surface()?
                     .cast::<IDirect3DDxgiInterfaceAccess>()?

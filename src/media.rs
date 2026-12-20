@@ -41,7 +41,7 @@ pub fn ty(major: &GUID, sub: &GUID) -> Result<IMFMediaType> {
         Ok(t)
     }
 }
-pub fn reader_from_path(path: &Path, a: Option<&IMFAttributes>) -> Result<IMFSourceReader> {
+fn reader_from_path(path: &Path, a: Option<&IMFAttributes>) -> Result<IMFSourceReader> {
     unsafe {
         Ok(MFCreateSourceReaderFromURL(
             &HSTRING::from(path.as_os_str()),
@@ -101,6 +101,37 @@ pub fn video_reader(path: &Path, w: u32, h: u32) -> Result<IMFSourceReader> {
         Ok(r)
     }
 }
+/// 48 kHz stereo s16.
+pub fn pcm() -> Result<IMFMediaType> {
+    unsafe {
+        let t = ty(&MFMediaType_Audio, &MFAudioFormat_PCM)?;
+        t.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2)?;
+        t.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, 48000)?;
+        t.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
+        t.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, 4)?;
+        t.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 192000)?;
+        Ok(t)
+    }
+}
+/// A reader that only delivers the audio stream, as 48 kHz stereo s16.
+pub fn audio_reader(path: &Path) -> Result<IMFSourceReader> {
+    unsafe {
+        let r = reader_from_path(path, None)?;
+        r.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as _, false)?;
+        r.SetStreamSelection(AUDIO, true)?;
+        r.SetCurrentMediaType(AUDIO, None, &pcm()?)?;
+        Ok(r)
+    }
+}
+/// Loudest sample of each 10 ms slice of the clip, spread evenly over `duration`.
+pub fn peaks(path: &Path, duration: i64) -> Result<Vec<u16>> {
+    let r = audio_reader(path)?;
+    let mut peaks = vec![0; (duration / (HNS / 100)).max(1) as usize];
+    while let Some((_, time, s)) = next(&r, AUDIO)? {
+        crate::pcm::peaks(&mut peaks, &sample_bytes(&s)?, time, duration);
+    }
+    Ok(peaks)
+}
 /// Opaque w×h pixels of a sample from `video_reader`.
 pub fn frame_bytes(sample: &IMFSample, w: u32, h: u32) -> Result<Vec<u8>> {
     let mut bytes = sample_bytes(sample)?;
@@ -120,28 +151,20 @@ pub fn sample_bytes(sample: &IMFSample) -> Result<Vec<u8>> {
         Ok(bytes)
     }
 }
-pub fn thumbnails(path: &Path, positions: &[i64], w: u32, h: u32) -> Result<Vec<Vec<u8>>> {
+pub fn thumbnail(path: &Path, pos: i64, w: u32, h: u32) -> Result<Vec<u8>> {
     let r = video_reader(path, w, h)?;
-    let mut result = Vec::new();
-    for &pos in positions {
-        seek(&r, pos)?;
-        let mut last = None;
-        while let Some((_, time, s)) = next(&r, VIDEO)? {
-            crate::player::yield_to_playback();
-            last = Some(s);
-            if time >= pos {
-                break;
-            }
+    seek(&r, pos)?;
+    let mut last = None;
+    while let Some((_, time, s)) = next(&r, VIDEO)? {
+        crate::player::yield_to_playback();
+        last = Some(s);
+        if time >= pos {
+            break;
         }
-        result.push(frame_bytes(&last.context("Missing video frame")?, w, h)?);
     }
-    Ok(result)
-}
-pub fn thumbnail(p: &Path, pos: i64, w: u32, h: u32) -> Result<Vec<u8>> {
-    Ok(thumbnails(p, &[pos], w, h)?.remove(0))
+    frame_bytes(&last.context("Missing video frame")?, w, h)
 }
 
-#[derive(Clone)]
 pub struct Segment {
     pub data: InMemoryRandomAccessStream,
     pub span: i64,

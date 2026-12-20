@@ -36,8 +36,8 @@ impl Encoder {
             let writer = MFCreateSinkWriterFromURL(windows::core::PCWSTR::null(), &bytes, &a)?;
             let out = ty(&MFMediaType_Video, &MFVideoFormat_H264)?;
             let input = ty(&MFMediaType_Video, &MFVideoFormat_ARGB32)?;
-            for (t, x, y) in [(&out, width, height), (&input, width, height)] {
-                t.SetUINT64(&MF_MT_FRAME_SIZE, pair(x, y))?;
+            for t in [&out, &input] {
+                t.SetUINT64(&MF_MT_FRAME_SIZE, pair(width, height))?;
                 t.SetUINT64(&MF_MT_FRAME_RATE, pair(60, 1))?;
                 t.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pair(1, 1))?;
                 t.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
@@ -53,17 +53,12 @@ impl Encoder {
             )?;
             writer.SetInputMediaType(video, &input, &params)?;
             let aac = ty(&MFMediaType_Audio, &MFAudioFormat_AAC)?;
-            let pcm = ty(&MFMediaType_Audio, &MFAudioFormat_PCM)?;
-            for t in [&aac, &pcm] {
-                t.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2)?;
-                t.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, 48000)?;
-                t.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
-            }
+            aac.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2)?;
+            aac.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, 48000)?;
+            aac.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
             aac.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 24000)?;
-            pcm.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, 4)?;
-            pcm.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 192000)?;
             let audio = writer.AddStream(&aac)?;
-            writer.SetInputMediaType(audio, &pcm, None)?;
+            writer.SetInputMediaType(audio, &pcm()?, None)?;
             writer.BeginWriting()?;
             Ok(Self {
                 writer,
