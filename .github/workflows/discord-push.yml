@@ -1,0 +1,45 @@
+name: Notification Discord Push
+
+on:
+  push:
+    branches:
+      - main # Retire ou adapte cette ligne pour suivre toutes les branches
+
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Envoyer l'embed personnalisé sur Discord
+        env:
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          jq -n \
+            --arg repo "${{ github.repository }}" \
+            --arg branch "${{ github.ref_name }}" \
+            --arg author "${{ github.actor }}" \
+            --arg avatar "https://github.com{{ github.actor }}.png" \
+            --arg compare "${{ github.event.compare }}" \
+            --arg commits "$(echo '${{ toJson(github.event.commits) }}' | jq -r '.[] | "• [`\(.id[0:7])`](\(.url)) \(.message | split("\n")[0]) — *\(.author.name)*"' | head -c 1000)" \
+            '{
+              username: "GitHub Bot",
+              avatar_url: "https://githubassets.com",
+              embeds: [{
+                title: ("Nouveau push sur " + $repo + " (" + $branch + ")"),
+                url: $compare,
+                color: 3447003,
+                author: {
+                  name: $author,
+                  icon_url: $avatar
+                },
+                fields: [
+                  {
+                    name: "Commits",
+                    value: (if $commits == "" then "Aucun détail de commit" else $commits end)
+                  }
+                ],
+                footer: {
+                  text: "GitHub Actions"
+                }
+              }]
+            }' | curl -H "Content-Type: application/json" -X POST -d @- "$DISCORD_WEBHOOK"
