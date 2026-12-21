@@ -14,43 +14,51 @@ jobs:
           DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
           COMMITS: ${{ toJson(github.event.commits) }}
           REPO: ${{ github.repository }}
-          BRANCH: ${{ github.ref_name }}
-          ACTOR: ${{ github.actor }}
+          REPO_NAME: ${{ github.event.repository.name }}
+          AVATAR: ${{ github.event.sender.avatar_url }}
           COMPARE: ${{ github.event.compare }}
+          TIMESTAMP: ${{ github.event.head_commit.timestamp }}
         run: |
           if [ -z "$DISCORD_WEBHOOK" ]; then
             echo "Erreur : le secret DISCORD_WEBHOOK est vide."
             exit 1
           fi
 
-          FORMATTED_COMMITS=$(echo "$COMMITS" | jq -r '.[] | "• [`\(.id[0:7])`](\(.url)) \(.message | split("\n")[0]) — *\(.author.name)*"' | head -c 1000)
+          COUNT=$(echo "$COMMITS" | jq 'length')
+          LABEL=$(if [ "$COUNT" -gt 1 ]; then echo "new commits"; else echo "new commit"; fi)
+
+          FORMATTED_COMMITS=$(echo "$COMMITS" | jq -r '.[] | "[`\(.id[0:7])`](\(.url)) \(.message | split("\n")[0]) - *\(.author.name)*"' | head -c 3800)
 
           PAYLOAD=$(jq -n \
-            --arg repo "$REPO" \
-            --arg branch "$BRANCH" \
-            --arg author "$ACTOR" \
-            --arg avatar "https://githubusercontent.com" \
+            --arg title "[$REPO_NAME] $COUNT $LABEL" \
+            --arg desc "${FORMATTED_COMMITS:-Aucun détail de commit}" \
             --arg compare "$COMPARE" \
-            --arg commits "$FORMATTED_COMMITS" \
+            --arg avatar "$AVATAR" \
+            --arg footer "GitHub · $REPO" \
+            --arg ts "$TIMESTAMP" \
             '{
-              username: "GitHub Bot",
+              username: "GitHub",
               embeds: [{
-                title: ("Nouveau push sur " + $repo + " (" + $branch + ")"),
+                title: $title,
                 url: $compare,
-                color: 3447003,
-                author: {
-                  name: $author,
-                  icon_url: $avatar
+                description: $desc,
+                color: 2326507,
+                thumbnail: {
+                  url: $avatar
                 },
-                fields: [
-                  {
-                    name: "Commits",
-                    value: (if $commits == "" then "Aucun détail de commit" else $commits end)
-                  }
-                ],
                 footer: {
-                  text: "GitHub Actions"
-                }
+                  text: $footer
+                },
+                timestamp: $ts
+              }],
+              components: [{
+                type: 1,
+                components: [{
+                  type: 2,
+                  style: 5,
+                  label: "Open on GitHub",
+                  url: $compare
+                }]
               }]
             }')
 
