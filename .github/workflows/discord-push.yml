@@ -15,7 +15,7 @@ jobs:
           COMMITS: ${{ toJson(github.event.commits) }}
         run: |
           if [ -z "$DISCORD_WEBHOOK" ]; then
-            echo "Erreur : le secret DISCORD_WEBHOOK est vide ou introuvable."
+            echo "Erreur : le secret DISCORD_WEBHOOK est vide."
             exit 1
           fi
 
@@ -30,7 +30,7 @@ jobs:
             --arg commits "$FORMATTED_COMMITS" \
             '{
               username: "GitHub Bot",
-              avatar_url: "https://githubassets.com",
+              avatar_url: "https://github.com",
               embeds: [{
                 title: ("Nouveau push sur " + $repo + " (" + $branch + ")"),
                 url: $compare,
