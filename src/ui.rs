@@ -453,46 +453,26 @@ impl Library {
             .hover(move |s| s.bg(rgb(if close { 0xc42b1c } else { self.ui.control })))
             .child(symbol(glyph).text_size(px(10.)))
     }
-    /// Title bar drawn by the app: logo, shortcut, capture state and window controls.
-    fn titlebar(&self, w: &Window, cx: &Context<Self>) -> Div {
-        let s = cx.global::<AppState>();
-        let c = &s.cfg;
-        let color = if s.active { self.ui.green } else { self.ui.red };
+    /// Title bar drawn by the app: logo and window controls.
+    fn titlebar(&self, w: &Window) -> Div {
         row()
             .w_full()
             .flex_none()
             .h(px(TITLEBAR))
             .bg(self.ui.material())
-            .gap(px(10.))
             .child(
                 row()
                     .window_control_area(WindowControlArea::Drag)
                     .flex_1()
                     .h_full()
-                    .pl(px(14.))
-                    .gap(px(10.))
+                    // Same column and glyph size as the rail icons below it.
                     .child(
-                        svg()
-                            .data(include_bytes!("../logo/clipper-symbol.svg"))
-                            .size(px(18.))
-                            .text_color(rgb(self.ui.accent)),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .child("Clipper"),
-                    )
-                    .child(div().flex_1())
-                    // No label: the dot alone says whether capture runs.
-                    .child(div().size(px(8.)).rounded_full().bg(rgb(color)))
-                    .child(self.ui.keys(&c.hotkey))
-                    .child(
-                        div()
-                            .pr(px(8.))
-                            .text_size(px(12.))
-                            .text_color(rgb(self.ui.gray))
-                            .child(format!("{} s clip", c.buffer_secs)),
+                        row().w(px(RAIL)).justify_center().child(
+                            svg()
+                                .data(include_bytes!("../logo/clipper-symbol.svg"))
+                                .size(px(20.))
+                                .text_color(rgb(self.ui.accent)),
+                        ),
                     ),
             )
             .child(self.caption("\u{e921}", WindowControlArea::Min))
@@ -610,6 +590,10 @@ impl Library {
                 )
             })
     }
+    /// Clip action: a bare glyph, its circle shown only on hover.
+    fn icon(&self, id: (&'static str, usize), glyph: &'static str, size: f32) -> Stateful<Div> {
+        self.ui.round(id, glyph, size, false).bg(transparent_black())
+    }
     fn copy_clip(path: &Path, cx: &App) {
         match sys::copy_file(path) {
             Ok(()) => notify(cx, "Clip copied"),
@@ -665,16 +649,14 @@ impl Library {
                     .gap(px(10.))
                     .pt(px(6.))
                     .child(
-                        self.ui
-                            .primary(("copy", 0usize), "Copy")
+                        self.icon(("copy", 0usize), "\u{e8c8}", 40.)
                             .map(|el| self.grid_list.track(1, el))
                             .on_click(cx.listener(move |_, _, _, cx| {
                                 Self::copy_clip(&copy, cx)
                             })),
                     )
                     .child(
-                        self.ui
-                            .button(("delete", 0usize), "Delete")
+                        self.icon(("delete", 0usize), "\u{e74d}", 40.)
                             .map(|el| self.grid_list.track(2, el))
                             .text_color(rgb(self.ui.red))
                             .on_click(cx.listener(move |v, _, _, cx| {
@@ -693,8 +675,7 @@ impl Library {
     fn card(&self, i: usize, c: &Clip, width: f32, cx: &Context<Self>) -> AnyElement {
         let (copy, remove) = (c.path.clone(), c.path.clone());
         let icon = |id: &'static str, glyph, slot| {
-            self.ui
-                .round((id, i), glyph, 32., false)
+            self.icon((id, i), glyph, 32.)
                 .map(|el| self.grid_list.track(3 * i + slot, el))
         };
         column()
@@ -847,7 +828,7 @@ impl Render for Library {
             .font_family("Segoe UI")
             .text_size(px(14.))
             .text_color(rgb(self.ui.ink))
-            .child(self.titlebar(w, cx))
+            .child(self.titlebar(w))
             .child(
                 row()
                     .w_full()
