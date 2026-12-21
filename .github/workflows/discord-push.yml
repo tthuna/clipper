@@ -3,7 +3,7 @@ name: Notification Discord Push
 on:
   push:
     branches:
-      - main # Retire ou adapte cette ligne pour suivre toutes les branches
+      - main
 
 jobs:
   notify:
@@ -12,15 +12,22 @@ jobs:
       - name: Envoyer l'embed personnalisé sur Discord
         env:
           DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          COMMITS: ${{ toJson(github.event.commits) }}
         run: |
-          jq -n \
+          if [ -z "$DISCORD_WEBHOOK" ]; then
+            echo "Erreur : le secret DISCORD_WEBHOOK est vide ou introuvable."
+            exit 1
+          fi
+
+          FORMATTED_COMMITS=$(echo "$COMMITS" | jq -r '.[] | "• [`\(.id[0:7])`](\(.url)) \(.message | split("\n")[0]) — *\(.author.name)*"' | head -c 1000)
+
+          PAYLOAD=$(jq -n \
             --arg repo "${{ github.repository }}" \
             --arg branch "${{ github.ref_name }}" \
             --arg author "${{ github.actor }}" \
             --arg avatar "https://github.com{{ github.actor }}.png" \
             --arg compare "${{ github.event.compare }}" \
-            --arg commits "$(echo '${{ toJson(github.event.commits) }}' | jq -r '.[] | "• [`\(.id[0:7])`](\(.url)) \(.message | split("\n")[0]) — *\(.author.name)*"' | head -c 1000)" \
+            --arg commits "$FORMATTED_COMMITS" \
             '{
               username: "GitHub Bot",
               avatar_url: "https://githubassets.com",
@@ -42,4 +49,6 @@ jobs:
                   text: "GitHub Actions"
                 }
               }]
-            }' | curl -H "Content-Type: application/json" -X POST -d @- "$DISCORD_WEBHOOK"
+            }')
+
+          curl -f -s -S -H "Content-Type: application/json" -X POST -d "$PAYLOAD" "$DISCORD_WEBHOOK"
