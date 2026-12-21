@@ -13,6 +13,10 @@ jobs:
         env:
           DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
           COMMITS: ${{ toJson(github.event.commits) }}
+          REPO: ${{ github.repository }}
+          BRANCH: ${{ github.ref_name }}
+          ACTOR: ${{ github.actor }}
+          COMPARE: ${{ github.event.compare }}
         run: |
           if [ -z "$DISCORD_WEBHOOK" ]; then
             echo "Erreur : le secret DISCORD_WEBHOOK est vide."
@@ -22,15 +26,14 @@ jobs:
           FORMATTED_COMMITS=$(echo "$COMMITS" | jq -r '.[] | "• [`\(.id[0:7])`](\(.url)) \(.message | split("\n")[0]) — *\(.author.name)*"' | head -c 1000)
 
           PAYLOAD=$(jq -n \
-            --arg repo "${{ github.repository }}" \
-            --arg branch "${{ github.ref_name }}" \
-            --arg author "${{ github.actor }}" \
-            --arg avatar "https://github.com{{ github.actor }}.png" \
-            --arg compare "${{ github.event.compare }}" \
+            --arg repo "$REPO" \
+            --arg branch "$BRANCH" \
+            --arg author "$ACTOR" \
+            --arg avatar "https://githubusercontent.com" \
+            --arg compare "$COMPARE" \
             --arg commits "$FORMATTED_COMMITS" \
             '{
               username: "GitHub Bot",
-              avatar_url: "https://github.com",
               embeds: [{
                 title: ("Nouveau push sur " + $repo + " (" + $branch + ")"),
                 url: $compare,
@@ -51,4 +54,11 @@ jobs:
               }]
             }')
 
-          curl -f -s -S -H "Content-Type: application/json" -X POST -d "$PAYLOAD" "$DISCORD_WEBHOOK"
+          RESPONSE=$(curl -s -w "\n%{http_code}" -H "Content-Type: application/json" -X POST -d "$PAYLOAD" "$DISCORD_WEBHOOK")
+          HTTP_CODE=$(echo "$RESPONSE" | tail -n1)
+          BODY=$(echo "$RESPONSE" | sed '$d')
+
+          if [ "$HTTP_CODE" -ge 400 ]; then
+            echo "Erreur Discord ($HTTP_CODE) : $BODY"
+            exit 1
+          fi
