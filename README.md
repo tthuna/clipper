@@ -2,7 +2,7 @@
 
 <h1><img src="./logo/banner-white-animated.svg" alt="Clipper" width="100%" /></h1>
 
-**Native Windows 11 replay recorder that saves the last moments of your screen with one shortcut.**
+**Win 11 screen recorder, built on rust with GPUI**
 
 ![Version](https://img.shields.io/badge/version-0.1.0-c8f23a?style=flat-square&labelColor=0d0d10) [![Platform](https://img.shields.io/badge/platform-Windows%2011%20x64-4d71ff?style=flat-square&labelColor=0d0d10)](#prerequisites) [![Rust](https://img.shields.io/badge/rust-1.100.1-f74c00?style=flat-square&labelColor=0d0d10&logo=rust&logoColor=white)](#prerequisites) [![UI](https://img.shields.io/badge/ui-GPUI-7a4dff?style=flat-square&labelColor=0d0d10)](https://www.gpui.rs)
 
